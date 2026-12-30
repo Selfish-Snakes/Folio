@@ -31,6 +31,16 @@
 			]
 		},
 		{
+			"Name": "FolioTests",
+			"Type": "UncookedOnly",
+			"LoadingPhase": "Default",
+			"PlatformAllowList": [
+				"Win64",
+				"Mac",
+				"Linux"
+			]
+		},
+		{
 			"Name": "FolioEditor",
 			"Type": "Editor",
 			"LoadingPhase": "Default",

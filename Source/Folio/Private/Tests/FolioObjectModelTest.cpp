@@ -1,6 +1,6 @@
 #include "Misc/AutomationTest.h"
 
-#if WITH_DEV_AUTOMATION_TESTS
+#if WITH_DEV_AUTOMATION_TESTS && WITH_EDITORONLY_DATA
 
 #include "FolioModule.h"
 #include "FolioObjectModel.h"

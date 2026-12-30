@@ -3,14 +3,9 @@
 #include "FolioInputDevice.h"
 #include "FolioInsights.h"
 
-#include "FolioCore/FolioDecorators.h"
 #include "FolioCore/FolioFlipbook.h"
 #include "FolioWebElement.h"
-#include "FolioCore/FolioLineGraph.h"
-#include "FolioCore/FolioPath.h"
-#include "FolioCore/FolioScale.h"
 #include "FolioCore/FolioFilters.h"
-#include "FolioCore/FolioFontEffects.h"
 #include "FolioCore/FolioFontEngine.h"
 #include "FolioCore/FolioRegistration.h"
 #include "FolioTerms.h"
@@ -29,6 +24,7 @@
 #include "FolioSystemInterface.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/ConfigCacheIni.h"
+#include "Misc/CoreMisc.h"
 #include "ShaderCore.h"
 #include "Misc/Paths.h"
 #include "HAL/FileManager.h"
@@ -46,9 +42,6 @@ FFolioModule::~FFolioModule() = default;
 void FFolioModule::StartupModule()
 {
 #if FOLIO_WITH_FREETYPE
-	// Before any face is loaded, so the core's generation scopes are captured from the start.
-	FolioInsights::Install();
-
 	const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("Folio"));
 	PluginRoot = Plugin.IsValid() ? FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir()) : FString();
 
@@ -58,6 +51,16 @@ void FFolioModule::StartupModule()
 	{
 		AddShaderSourceDirectoryMapping(TEXT("/Folio"), FPaths::Combine(PluginRoot, TEXT("Shaders/Private")));
 	}
+
+	// Editor -server still has FreeType. A NullRHI editor running automation still needs documents.
+	if (IsRunningDedicatedServer())
+	{
+		UE_LOG(LogFolio, Log, TEXT("Dedicated server. Skipping Folio UI startup."));
+		return;
+	}
+
+	// Before any face is loaded, so the core's generation scopes are captured from the start.
+	FolioInsights::Install();
 
 	// Documents live in the project rather than the plugin: Folio ships no game UI.
 	ContentRoot = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
@@ -182,6 +185,11 @@ void FFolioModule::StartupModule()
 void FFolioModule::ShutdownModule()
 {
 #if FOLIO_WITH_FREETYPE
+	if (IsRunningDedicatedServer())
+	{
+		return;
+	}
+
 	// Dropped before RmlUi goes, since the pass reads recordings that belong to documents.
 	WorldPass.Reset();
 

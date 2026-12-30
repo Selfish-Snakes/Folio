@@ -73,7 +73,7 @@ void UFolioMarkerDocument::OnRegister()
 	// Only in a game. A marker is a projection through a player's camera, and there is no player in
 	// the level editor - a preview would have to invent a view and would be showing something else.
 	const UWorld* World = GetWorld();
-	if (!World || !World->IsGameWorld())
+	if (!World || !World->IsGameWorld() || World->IsNetMode(NM_DedicatedServer))
 	{
 		return;
 	}

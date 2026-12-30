@@ -15,6 +15,7 @@
 
 #include "Async/Async.h"
 #include "Blueprint/SlateBlueprintLibrary.h"
+#include "Engine/World.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Widgets/SNullWidget.h"
 
@@ -38,9 +39,9 @@ namespace
 
 TSharedRef<SWidget> UFolioWidget::RebuildWidget()
 {
-	// A designer preview has no RmlUi and must not try to build one: the module reports its own
-	// failure, and a null widget here keeps the palette usable either way.
-	if (!FFolioModule::IsAvailable() || !FFolioModule::Get().IsRmlInitialised())
+	if (const UWorld* World = GetWorld();
+		!FFolioModule::IsAvailable() || !FFolioModule::Get().IsRmlInitialised()
+		|| (World && World->IsNetMode(NM_DedicatedServer)))
 	{
 		return SNullWidget::NullWidget;
 	}

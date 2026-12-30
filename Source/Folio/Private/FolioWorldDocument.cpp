@@ -155,7 +155,8 @@ void UFolioWorldDocument::OnRegister()
 {
 	Super::OnRegister();
 
-	if (!FFolioModule::IsAvailable() || !FFolioModule::Get().IsRmlInitialised())
+	// A dedicated PIE world can share a process with clients that need RmlUi.
+	if (!FFolioModule::IsAvailable() || !FFolioModule::Get().IsRmlInitialised() || IsNetMode(NM_DedicatedServer))
 	{
 		return;
 	}

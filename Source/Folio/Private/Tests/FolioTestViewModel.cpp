@@ -1,5 +1,7 @@
 #include "FolioTestViewModel.h"
 
+#if WITH_EDITORONLY_DATA
+
 // The trailing semicolon is not optional: the macro closes an array initialiser, not a statement.
 UE_FIELD_NOTIFICATION_IMPLEMENT_CLASS_DESCRIPTOR_TwoFields(UFolioTestViewModel, Score, PlayerName);
 
@@ -67,3 +69,5 @@ void UFolioTestViewModel::BroadcastFieldValueChanged(const UE::FieldNotification
 {
 	Notifications.Broadcast(this, InFieldId);
 }
+
+#endif

@@ -8,6 +8,8 @@
 
 #include "FolioTestViewModel.generated.h"
 
+#if WITH_EDITORONLY_DATA
+
 /**
  * A view model that reports its own changes, for the tests to bind against.
  *
@@ -66,7 +68,7 @@ struct FFolioTestGlyph
 {
 	GENERATED_BODY()
 
-	UPROPERTY(BlueprintReadWrite, Category = "Folio")
+	UPROPERTY(EditAnywhere, Category = "Folio")
 	FString Cap;
 };
 
@@ -76,20 +78,20 @@ struct FFolioTestRow
 {
 	GENERATED_BODY()
 
-	UPROPERTY(BlueprintReadWrite, Category = "Folio")
+	UPROPERTY(EditAnywhere, Category = "Folio")
 	FString Name;
 
-	UPROPERTY(BlueprintReadWrite, Category = "Folio")
+	UPROPERTY(EditAnywhere, Category = "Folio")
 	float Health = 0.0f;
 
-	UPROPERTY(BlueprintReadWrite, Category = "Folio")
+	UPROPERTY(EditAnywhere, Category = "Folio")
 	FFolioTestGlyph Glyph;
 
 	/** A list inside the row, for the test that iterates one inside another. */
-	UPROPERTY(BlueprintReadWrite, Category = "Folio")
+	UPROPERTY(EditAnywhere, Category = "Folio")
 	TArray<FFolioTestGlyph> Slots;
 
-	UPROPERTY(BlueprintReadWrite, Category = "Folio")
+	UPROPERTY(EditAnywhere, Category = "Folio")
 	TArray<FString> Tags;
 };
 
@@ -125,3 +127,5 @@ public:
 	UPROPERTY(BlueprintReadWrite, Category = "Folio")
 	TMap<FString, int32> Unbindable;
 };
+
+#endif

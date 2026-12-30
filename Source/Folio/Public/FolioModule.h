@@ -49,7 +49,7 @@ public:
 	virtual void StartupModule() override;
 	virtual void ShutdownModule() override;
 
-	/** False if RmlUi failed to initialise; every Folio widget renders nothing in that case. */
+	/** False on dedicated servers or if RmlUi failed to initialise. */
 	bool IsRmlInitialised() const { return bRmlInitialised; }
 
 	/** Absolute path to the directory documents resolve against. */
