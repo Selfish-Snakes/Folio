@@ -1,0 +1,12 @@
+<rml>
+<head>
+    <title>Visibility</title>
+    <style>#conditional { display: block; height: 40px; }</style>
+</head>
+<body style="display:block;width:500px;height:300px;" data-model="hud">
+    <div id="rows" style="display:block;">
+        <button style="display:block;width:200px;height:160px;" data-visible="Score &gt; 0" data-event-click="RequestAction"></button>
+        <div id="conditional" data-if="Score &gt; 0"></div>
+    </div>
+</body>
+</rml>

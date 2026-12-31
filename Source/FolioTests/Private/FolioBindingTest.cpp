@@ -25,12 +25,14 @@ namespace Folio::BindingTests
 	{
 		const FString Model = TEXT("hud");
 
-		FString ScoreDocument()
+		FString TestDocument(const TCHAR* File)
 		{
-			FString Path = FFolioModule::Get().GetPluginRoot() / TEXT("Source/FolioTests/Private/Score.rml");
+			FString Path = FFolioModule::Get().GetPluginRoot() / TEXT("Source/FolioTests/Private") / File;
 			FPaths::MakePathRelativeTo(Path, *(FFolioModule::Get().GetContentRoot() / TEXT("")));
 			return Path;
 		}
+
+		FString ScoreDocument() { return TestDocument(TEXT("Score.rml")); }
 
 		int32 Width(FFolioDocumentHost* Host)
 		{
@@ -478,6 +480,31 @@ namespace Folio::BindingTests
 	}
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFolioInheritedDisplay, "Folio.Host.InheritedDisplayNeverInvokesGetter",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFolioInheritedDisplay::RunTest(const FString&)
+{
+	using namespace Folio::BindingTests;
+	const TStrongObjectPtr Source(NewObject<UFolioGetterTestSource>());
+	Source->SetScore(41);
+	FScreen Screen;
+	AddExpectedMessage(TEXT("cannot expose GetScore to markup"), ELogVerbosity::Warning,
+		EAutomationExpectedMessageFlags::Contains, -1);
+	if (!TestTrue(TEXT("[Setup] The notifying source binds without polling"), Screen.View->BindViewModel(Model, Source.Get(), false)))
+	{
+		return false;
+	}
+	Screen.Mount();
+	TestEqual(TEXT("[Initial] The inherited property sets the width"), Width(Screen.Host()), 41);
+	Source->SetScore(82);
+	TestEqual(TEXT("[Change] Notification updates the width"), Width(Screen.Host()), 82);
+	TestEqual(TEXT("[Display] The callable getter was never invoked"), Source->GetterCalls, 0);
+	TestEqual(TEXT("[Control] A direct call still reads the score"), Source->GetScore(), 82);
+	TestEqual(TEXT("[Control] The counter records the direct call"), Source->GetterCalls, 1);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFolioScreenReplacement, "Folio.Host.ScreenReplacementShowsAndInvokesTheNewSource",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -785,6 +812,40 @@ bool FFolioHostCloseOnClick::RunTest(const FString&)
 	Source->OnAction.Unbind();
 	TestNull(TEXT("[Close] The component released its host"), Panel.Host());
 	TestEqual(TEXT("[Close] One command completed"), Source->Clicks, 1);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFolioHostVisibility, "Folio.Host.HiddenAndCollapsedControlsHaveDifferentLayout",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFolioHostVisibility::RunTest(const FString&)
+{
+	using namespace Folio::BindingTests;
+	const TStrongObjectPtr Source(NewObject<UFolioHostTestSource>());
+	FScreen Screen;
+	Screen.View->BindViewModel(Model, Source.Get(), false);
+	Screen.Mount(TestDocument(TEXT("Visibility.rml")));
+	FFolioDocumentHost* Host = Screen.Host();
+	if (!TestTrue(TEXT("[Setup] The visibility document loaded"), Host && Host->GetDocument()))
+	{
+		return false;
+	}
+
+	const auto Height = [Host]
+	{
+		Host->SetSize(FIntPoint(500, 300));
+		Host->TickDataModels();
+		Host->Update(1.f / 60.f, 1.f, 1.f);
+		const auto Rows = Host->GetElementSize(TEXT("rows"));
+		return Rows.IsSet() ? FMath::RoundToInt32(Rows->Y) : -1;
+	};
+	TestEqual(TEXT("[Hidden] The hidden control reserves space, the collapsed row releases it"), Height(), 160);
+	Click(Screen);
+	TestEqual(TEXT("[Hidden] No action from a hidden target"), Source->Clicks, 0);
+	Source->SetScore(1);
+	TestEqual(TEXT("[Shown] Both rows contribute to layout"), Height(), 200);
+	Click(Screen);
+	TestEqual(TEXT("[Shown] The control is clickable again"), Source->Clicks, 1);
 	return true;
 }
 

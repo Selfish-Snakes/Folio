@@ -19,6 +19,12 @@
 #include "UObject/UnrealType.h"
 #include "Widgets/Notifications/SNotificationList.h"
 
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#include "Misc/ScopeExit.h"
+#include "Tests/FolioSchemaTestSource.h"
+#endif
+
 #define LOCTEXT_NAMESPACE "Folio"
 
 namespace
@@ -191,6 +197,28 @@ namespace
 		return Parsed;
 	}
 
+	/** Studio uses the JSON value as-is. Reuse a sample only if its kind matches the field. */
+	bool IsCompatibleSample(const TSharedPtr<FJsonValue>& Sample, const FString& Type)
+	{
+		if (!Sample.IsValid())
+		{
+			return false;
+		}
+		if (Type == TEXT("bool"))
+		{
+			return Sample->Type == EJson::Boolean;
+		}
+		if (Type == TEXT("float"))
+		{
+			return Sample->Type == EJson::Number;
+		}
+		if (Type == TEXT("int") || Type == TEXT("enum"))
+		{
+			return Sample->Type == EJson::Number && FMath::TruncToDouble(Sample->AsNumber()) == Sample->AsNumber();
+		}
+		return Type == TEXT("array") ? Sample->Type == EJson::Array : Sample->Type == EJson::String;
+	}
+
 	TSharedRef<FJsonObject> DescribeClass(const FString& ModelName, const UClass& Class, const FString& UiRoot,
 		const TSharedPtr<FJsonObject>& Previous)
 	{
@@ -246,11 +274,12 @@ namespace
 			{
 				Sample = (*PreviousField)->TryGetField(TEXT("sample"));
 			}
-			if (!Sample.IsValid() && Mock.IsValid())
+			const FString Type = Field->GetStringField(TEXT("type"));
+			if (!IsCompatibleSample(Sample, Type) && Mock.IsValid())
 			{
 				Sample = Mock->TryGetField(Property->GetName());
 			}
-			if (Sample.IsValid())
+			if (IsCompatibleSample(Sample, Type))
 			{
 				Field->SetField(TEXT("sample"), Sample);
 			}
@@ -366,3 +395,51 @@ static FAutoConsoleCommand GFolioExportViewModelSchemas(
 	FConsoleCommandDelegate::CreateStatic(&FolioSchemaExport::ExportViewModelSchemas));
 
 #undef LOCTEXT_NAMESPACE
+
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFolioSchemaInheritedDisplay, "Folio.Schema.InheritedDisplayPreservesCompatibleSamples",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFolioSchemaInheritedDisplay::RunTest(const FString&)
+{
+	const FString Root = FPaths::ProjectSavedDir() / TEXT("Automation") / FGuid::NewGuid().ToString();
+	ON_SCOPE_EXIT { IFileManager::Get().DeleteDirectory(*Root, false, true); };
+	const FString Mock = Root / TEXT("mock/meter.json");
+	if (!TestTrue(TEXT("[Setup] Save the model mock"), FFileHelper::SaveStringToFile(
+		TEXT(R"({"bShowBar":true,"Fraction":0.75,"Label":42})"), *Mock)))
+	{
+		return false;
+	}
+
+	const UClass& Source = *UFolioSchemaTestSource::StaticClass();
+	const auto Previous = DescribeClass(TEXT("meter"), Source, Root, nullptr);
+	const auto Fields = Previous->GetObjectField(TEXT("fields"));
+	const auto ShowBar = Fields->GetObjectField(TEXT("bShowBar"));
+	const auto Fraction = Fields->GetObjectField(TEXT("Fraction"));
+	const auto Label = Fields->GetObjectField(TEXT("Label"));
+	TestEqual(TEXT("[Types] The bool keeps its prefix"), ShowBar->GetStringField(TEXT("type")), TEXT("bool"));
+	TestEqual(TEXT("[Types] Fraction"), Fraction->GetStringField(TEXT("type")), TEXT("float"));
+	TestEqual(TEXT("[Types] Label"), Label->GetStringField(TEXT("type")), TEXT("text"));
+	TestFalse(TEXT("[Display] Inherited fields are read-only"),
+		ShowBar->HasField(TEXT("writable")) || Fraction->HasField(TEXT("writable")) || Label->HasField(TEXT("writable")));
+	TestFalse(TEXT("[Display] A getter is not a field"), Fields->HasField(TEXT("GetFraction")));
+	const TSharedPtr<FJsonObject>* Commands = nullptr;
+	TestFalse(TEXT("[Display] A getter is not a command"),
+		Previous->TryGetObjectField(TEXT("commands"), Commands) && (*Commands)->HasField(TEXT("GetFraction")));
+	TestFalse(TEXT("[Mock] A number is not a text sample"), Label->HasField(TEXT("sample")));
+	TestFalse(TEXT("[Mock] An old scalar cannot shadow a list"), IsCompatibleSample(
+		MakeShared<FJsonValueString>(TEXT("old label")), TEXT("array")));
+	TestTrue(TEXT("[Mock] An empty list is a valid sample"), IsCompatibleSample(
+		MakeShared<FJsonValueArray>(TArray<TSharedPtr<FJsonValue>>{}), TEXT("array")));
+
+	ShowBar->SetBoolField(TEXT("sample"), false);
+	Fraction->SetStringField(TEXT("sample"), TEXT("invalid"));
+	Label->SetStringField(TEXT("sample"), TEXT("Ready"));
+	const auto Updated = DescribeClass(TEXT("meter"), Source, Root, Previous)->GetObjectField(TEXT("fields"));
+	TestFalse(TEXT("[Re-export] Keep false over the mock"), Updated->GetObjectField(TEXT("bShowBar"))->GetBoolField(TEXT("sample")));
+	TestEqual(TEXT("[Re-export] Use the mock for an incompatible sample"),
+		Updated->GetObjectField(TEXT("Fraction"))->GetNumberField(TEXT("sample")), 0.75);
+	TestEqual(TEXT("[Re-export] Keep authored text"), Updated->GetObjectField(TEXT("Label"))->GetStringField(TEXT("sample")), TEXT("Ready"));
+	return true;
+}
+#endif

@@ -84,3 +84,19 @@ public:
 private:
 	UE::FieldNotification::FFieldMulticastDelegate Notifications;
 };
+
+UCLASS(NotBlueprintable, Hidden)
+class UFolioGetterTestSource : public UFolioHostTestSource
+{
+	GENERATED_BODY()
+
+public:
+	mutable int32 GetterCalls = 0;
+
+	UFUNCTION(BlueprintPure, Category = "Folio")
+	int32 GetScore() const
+	{
+		++GetterCalls;
+		return Score;
+	}
+};
