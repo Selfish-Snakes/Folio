@@ -39,6 +39,8 @@ export interface Schema {
 	/** Set when Unreal wrote the file from an existing class, which is then the source of truth. */
 	source?: 'reflected';
 	structs?: Record<string, { fields: Record<string, Field> }>;
+	/** Object arrays share the type declared by their inner property. Their commands target a live row. */
+	objects?: Record<string, { fields: Record<string, Field>; commands?: Record<string, string[]> }>;
 	fields: Record<string, Field>;
 	/** Each command's parameters, as `type Name`. */
 	commands?: Record<string, string[]>;
@@ -52,6 +54,8 @@ interface CommandCall {
 	name: string;
 	args: string[];
 	range: Range;
+	row?: RowSource;
+	aliases: ReadonlyMap<string, string>;
 }
 
 export interface ModelUse {
@@ -164,6 +168,43 @@ function emptyUse(): ModelUse {
 	return { values: new Set(), members: new Map(), commands: new Map(), calls: [], writes: [] };
 }
 
+export interface RowSource {
+	alias: string;
+	array: string;
+}
+
+export function rowDescription(schema: Schema, field: Field | undefined) {
+	if (field?.type !== 'array' || !field.of) return undefined;
+	return schema.structs?.[field.of] ?? schema.objects?.[field.of];
+}
+
+/** A click must identify the nearest explicit loop, without a second meaning for its alias. */
+export function rowSource(element: RmlElement | null): RowSource | undefined {
+	let source: RowSource | undefined;
+	for (let at = element; at; at = at.parent) {
+		if (at.attributes.some((attribute) => attribute.name.startsWith('data-alias-'))) return;
+		const loop = at.attributes.find((attribute) => attribute.name === 'data-for');
+		if (loop) {
+			const match = /^\s*([A-Za-z]\w*)\s*(?:,\s*([A-Za-z]\w*)\s*)?:\s*([A-Za-z]\w*)\s*$/.exec(decodeEntities(loop.value));
+			if (!match) return;
+			const [, alias, index = 'it_index', array] = match;
+			if (alias === index || alias === 'true' || alias === 'false') return;
+			if (!source) source = { alias, array };
+			else if ([alias, index].includes(source.alias) || [alias, index].includes(source.array)) return;
+		}
+		if (at.attributes.some((attribute) => attribute.name === 'data-model')) break;
+	}
+	return source;
+}
+
+export function rowCommands(schema: Schema, row: RowSource): string[] {
+	if (!schema.restricted || Object.hasOwn(schema.fields, row.alias)) return [];
+	const field = schema.fields[row.array];
+	if (field?.type !== 'array' || !field.of) return [];
+	const commands = schema.objects?.[field.of]?.commands;
+	return Object.keys(commands ?? {}).filter((name) => commands?.[name].length === 0 && !Object.hasOwn(schema.commands ?? {}, name));
+}
+
 /** Reads a document's binding surface: every model it names, and what it asks of each. */
 export function extractBindings(text: string): Map<string, ModelUse> {
 	const models = new Map<string, ModelUse>();
@@ -206,13 +247,15 @@ export function extractBindings(text: string): Map<string, ModelUse> {
 					scope.use?.writes.push({ name: entry.value.trim(), range });
 				}
 			} else if (entry.name.startsWith('data-event-') && scope.use) {
-				for (const statement of splitTopLevel(decodeEntities(entry.value), ';')) {
-					const call = /^([A-Za-z_]\w*)\s*(?:\((.*)\))?$/s.exec(statement);
+				const event = decodeEntities(entry.value).trim();
+				const row = entry.name === 'data-event-click' && /^[A-Za-z]\w*\s*\(\s*[A-Za-z]\w*\s*\)\s*;?$/.test(event) ? rowSource(element) : undefined;
+				for (const statement of splitTopLevel(event, ';')) {
+					const call = /^([A-Za-z_][\w.]*)\s*(?:\((.*)\))?$/s.exec(statement);
 					if (call) {
 						const inner = (call[2] ?? '').trim();
 						const args = inner ? splitTopLevel(inner, ',') : [];
 						scope.use.commands.set(call[1], args.length);
-						scope.use.calls.push({ name: call[1], args, range });
+						scope.use.calls.push({ name: call[1], args, range, row, aliases: scope.aliases });
 						readExpression(inner, scope);
 					} else {
 						const assignment = /^([\w.]+(?:\s*\[[^\]]+\][\w.]*)*)\s*=(?!=)/.exec(statement);
@@ -301,18 +344,29 @@ export function mockFromSchema(schema: Schema): Record<string, unknown> {
 }
 
 /** Keep the stored parameter declarations usable by code generation. Only the UI adds token hints. */
-export function commandParameters(schema: Schema, name: string): string[] | undefined {
+export function commandParameters(schema: Schema, name: string, row?: RowSource): string[] | undefined {
 	const declaration = schema.commands?.[name];
-	if (!Array.isArray(declaration)) return undefined;
+	if (!Array.isArray(declaration)) return row && rowCommands(schema, row).includes(name) ? [row.alias] : undefined;
 	return declaration.map((parameter) => {
 		const tokens = schema.enumTokens?.[name]?.[parameter.split(/\s+/)[1]];
 		return tokens ? `${parameter} (${tokens.map((token) => `'${token}'`).join(' | ')})` : parameter;
 	});
 }
 
+function argumentValue(arg: string): string {
+	while (arg.startsWith('(') && arg.endsWith(')')) arg = arg.slice(1, -1).trim();
+	return arg;
+}
+
+/** The runtime reserves an object row's occurrence token for row dispatch. */
+function isObjectRow(schema: Schema, aliases: CommandCall['aliases'], arg: string): boolean {
+	const array = aliases.get(arg) ?? /^([A-Za-z]\w*)\s*\[.+\]$/.exec(arg)?.[1];
+	const field = array ? schema.fields[array] : undefined;
+	return field?.type === 'array' && !!field.of && !!schema.objects?.[field.of];
+}
+
 /** Expressions such as event values and row indices are checked against the actual value at dispatch. */
 function acceptsArgument(arg: string, type: string, tokens?: string[]): boolean {
-	while (arg.startsWith('(') && arg.endsWith(')')) arg = arg.slice(1, -1).trim();
 	if (!arg) return false;
 	if (arg === 'true' || arg === 'false') return type === 'bool';
 	// RmlUi starts a numeric factor with a digit or minus. It accepts -.5 but has no exponent syntax.
@@ -344,23 +398,28 @@ export function validate(schema: Schema, use: ModelUse): Issue[] {
 	for (const [array, members] of use.members) {
 		const field = schema.fields[array];
 		if (!field || field.type !== 'array' || !field.of) continue;
-		const struct = schema.structs?.[field.of];
+		const struct = rowDescription(schema, field);
 		if (!struct) continue;
 		for (const member of [...members].sort()) {
-			if (!(member in struct.fields)) issues.push({ severity: 'error', name: `${array}.${member}`, message: `A row of '${array}' has no '${member}'.` });
+			if (!Object.hasOwn(struct.fields, member)) issues.push({ severity: 'error', name: `${array}.${member}`, message: `A row of '${array}' has no '${member}'.` });
 		}
 	}
 
-	for (const { name, args, range } of use.calls) {
+	for (const { name, args, range, row, aliases } of use.calls) {
 		const declared = schema.commands?.[name];
 		if (!Array.isArray(declared)) {
-			issues.push({ severity: 'error', name, range, message: `'${name}' is called by the markup but the model declares no such command.` });
+			if (row && args[0] === row.alias && rowCommands(schema, row).includes(name)) continue;
+			const message = Object.values(schema.objects ?? {}).some((object) => Object.hasOwn(object.commands ?? {}, name))
+				? `'${name}' requires a single click call with the current row alias from a permitted list.`
+				: `'${name}' is called by the markup but the model declares no such command.`;
+			issues.push({ severity: 'error', name, range, message });
 		} else if (declared.length !== args.length) {
 			issues.push({ severity: 'error', name, range, message: `'${name}' is called with ${args.length} argument(s) but takes ${declared.length}.` });
 		} else if (schema.restricted) {
 			declared.forEach((parameter, index) => {
 				const [type, key] = parameter.split(/\s+/);
-				if (!acceptsArgument(args[index], type, schema.enumTokens?.[name]?.[key])) {
+				const arg = argumentValue(args[index]);
+				if (isObjectRow(schema, aliases, arg) || !acceptsArgument(arg, type, schema.enumTokens?.[name]?.[key])) {
 					const expected = commandParameters(schema, name)![index];
 					issues.push({ severity: 'error', name, range, message: `'${name}' expects ${expected} for argument ${index + 1}.` });
 				}
@@ -401,7 +460,7 @@ export function mergeUses(uses: ModelUse[]): ModelUse {
 export function bindableNames(schema: Schema): string[] {
 	const names = Object.keys(schema.fields);
 	for (const field of Object.values(schema.fields)) {
-		const struct = field.type === 'array' && field.of ? schema.structs?.[field.of] : undefined;
+		const struct = rowDescription(schema, field);
 		if (struct) names.push(...Object.keys(struct.fields));
 	}
 	return [...new Set(names)].sort();

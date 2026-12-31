@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import {
 	addCommand, addField, createSchema, dataStore, ModelState, removeField, setCommand, setFieldType, setMockValue, setSample, updateSchema,
 } from '../data/models';
-import { commandParameters, Field, FIELD_TYPES, FieldType, Schema } from '../data/schema';
+import { commandParameters, Field, FIELD_TYPES, FieldType, rowDescription, Schema } from '../data/schema';
 import { showPanel } from '../dock';
 import { basename } from '../paths';
 import { openFile, store } from '../session';
@@ -38,9 +38,9 @@ function Scalar({ type, value, onChange }: { type: FieldType | null; value: unkn
 	return <Text value={typeof value === 'string' ? value : JSON.stringify(value ?? '')} onCommit={onChange} />;
 }
 
-/** The rows of an array, one line each, with a column per member when the rows are structs. */
+/** The rows of an array, one line each, with a column per member. */
 function Rows({ field, schema, value, onChange }: { field: Field | null; schema: Schema | null; value: unknown[]; onChange: (value: unknown[]) => void }) {
-	const struct = field?.of ? schema?.structs?.[field.of] : undefined;
+	const struct = field && schema ? rowDescription(schema, field) : undefined;
 	const sampleRow = value.find((row) => row && typeof row === 'object') as Record<string, unknown> | undefined;
 	const columns = struct ? Object.keys(struct.fields) : sampleRow ? Object.keys(sampleRow) : null;
 	const scalarType = !columns && field?.of && FIELD_TYPES.includes(field.of as FieldType) ? (field.of as FieldType) : null;
@@ -119,7 +119,7 @@ function Commands({ model }: { model: ModelState }) {
 				<div key={name} className="data-field-head">
 					<span className="data-name">{name}</span>
 					{model.schema?.restricted ? (
-						<span className="data-value">{commandParameters(model.schema, name)?.join(', ') ?? 'Not permitted'}</span>
+						<span className="data-value">{commandParameters(model.schema, name, model.use.calls.find((call) => call.name === name)?.row)?.join(', ') ?? 'Not permitted'}</span>
 					) : Object.hasOwn(declared, name) ? (
 						<>
 							<div className="data-value">

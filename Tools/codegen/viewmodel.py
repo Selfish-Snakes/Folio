@@ -31,6 +31,7 @@ then an output too: `--mock-out` writes the one the schema describes.
 from __future__ import annotations
 
 import argparse
+from html.parser import HTMLParser
 import json
 import pathlib
 import re
@@ -162,7 +163,7 @@ SCHEMA_TYPES = {
 LOOP = re.compile(r'data-for\s*=\s*"\s*([A-Za-z_]\w*)\s*(?:,\s*([A-Za-z_]\w*)\s*)?:')
 
 
-def schema_type(field: dict, problems: list[str], where: str) -> str:
+def schema_type(field: dict, problems: list[str], where: str, objects: dict) -> str:
     kind = field.get("type", "string")
     if kind == "enum":
         if not field.get("enum"):
@@ -171,6 +172,8 @@ def schema_type(field: dict, problems: list[str], where: str) -> str:
         return field["enum"]
     if kind == "array":
         inner = field.get("of", "string")
+        if inner in objects:
+            return f"TArray<TObjectPtr<{inner}>>"
         return f"TArray<{SCHEMA_TYPES[inner][0] if inner in SCHEMA_TYPES else inner}>"
     if kind not in SCHEMA_TYPES:
         problems.append(f"'{where}' has unknown type '{kind}', so it is generated as an FString.")
@@ -258,6 +261,9 @@ def generate_from_schema(schema: dict, schema_name: str, api: str) -> tuple[str,
     out += [f'#include "{include}"' for include in schema.get("includes", [])]
     out += ["", f'#include "{base_name[1:]}.generated.h"', ""]
 
+    objects = schema.get("objects", {})
+    if objects:
+        out += [f"class {name};" for name in sorted(objects)] + [""]
     structs = schema.get("structs", {})
     for struct_name in struct_order(structs):
         struct = structs[struct_name]
@@ -273,7 +279,7 @@ def generate_from_schema(schema: dict, schema_name: str, api: str) -> tuple[str,
             documented(out, field.get("doc"), "\t")
             out += [
                 f'\tUPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "{category}")',
-                f"\t{schema_type(field, problems, f'{struct_name}.{name}')} {name}{schema_default(field)};",
+                f"\t{schema_type(field, problems, f'{struct_name}.{name}', objects)} {name}{schema_default(field)};",
                 "",
             ]
         out[-1] = "};"
@@ -302,7 +308,7 @@ def generate_from_schema(schema: dict, schema_name: str, api: str) -> tuple[str,
         access = "BlueprintReadWrite" if field.get("writable") else "BlueprintReadOnly"
         out += [
             f'\tUPROPERTY({access}, Category = "{category}")',
-            f"\t{schema_type(field, problems, name)} {name}{schema_default(field)};",
+            f"\t{schema_type(field, problems, name, objects)} {name}{schema_default(field)};",
             "",
         ]
 
@@ -319,6 +325,57 @@ def generate_from_schema(schema: dict, schema_name: str, api: str) -> tuple[str,
     return "\n".join(out) + "\n", problems
 
 
+class RowCalls(HTMLParser):
+    """Keep row clicks out of the parent signature check only within their own loop."""
+
+    def __init__(self, schema: dict):
+        super().__init__()
+        self.schema = schema
+        self.scopes: list[dict] = []
+        self.valid: dict[str, bool] = {}
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        self.scopes.append(attributes)
+        for event, value in attrs:
+            if not event.startswith("data-event-") or not value:
+                continue
+            name = value.split("(", 1)[0].strip()
+            if name in self.schema.get("commands", {}):
+                continue
+            match = re.fullmatch(r"\s*[A-Za-z]\w*\s*\(\s*([A-Za-z]\w*)\s*\)\s*;?\s*", value)
+            allowed = event == "data-event-click" and match and self.permitted(name, match[1])
+            self.valid[name] = self.valid.get(name, True) and bool(allowed)
+
+    def handle_endtag(self, tag):
+        if self.scopes:
+            self.scopes.pop()
+
+    def permitted(self, name: str, alias: str) -> bool:
+        fields = self.schema.get("fields", {})
+        if alias in fields:
+            return False
+        source = None
+        for scope in reversed(self.scopes):
+            if any(key.startswith("data-alias-") for key in scope):
+                return False
+            if "data-for" in scope:
+                loop = re.fullmatch(r"\s*([A-Za-z]\w*)\s*(?:,\s*([A-Za-z]\w*)\s*)?:\s*([A-Za-z]\w*)\s*", scope["data-for"] or "")
+                if not loop or loop[1] in {"true", "false", loop[2] or "it_index"}:
+                    return False
+                if source is None:
+                    if alias != loop[1]:
+                        return False
+                    source = loop[3]
+                elif {alias, source}.intersection({loop[1], loop[2] or "it_index"}):
+                    return False
+            if "data-model" in scope:
+                break
+        field = fields.get(source, {})
+        row = self.schema["objects"].get(field.get("of"), {})
+        return field.get("type") == "array" and row.get("commands", {}).get(name) == []
+
+
 def check_documents(schema: dict, root: pathlib.Path) -> list[str]:
     """What the documents a schema names bind that it lacks, and what it declares that none of them bind."""
     problems: list[str] = []
@@ -332,8 +389,17 @@ def check_documents(schema: dict, root: pathlib.Path) -> list[str]:
             continue
 
         _model, values, commands = scan(document)
+        text = document.read_text(encoding="utf-8")
+        if schema.get("restricted") and schema.get("objects"):
+            rows = RowCalls(schema)
+            rows.feed(text)
+            for name, valid in rows.valid.items():
+                if valid:
+                    commands.pop(name, None)
+                elif re.fullmatch(r"[A-Za-z][\w.]*", name):
+                    commands.setdefault(name, [])
         # A loop variable is the document's own name for a row, not something the model supplies.
-        for match in LOOP.finditer(document.read_text(encoding="utf-8")):
+        for match in LOOP.finditer(text):
             values -= {name for name in match.groups() if name}
         bound |= values
         called.update(commands)

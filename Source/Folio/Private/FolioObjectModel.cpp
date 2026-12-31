@@ -6,10 +6,12 @@
 #include "FolioCommandPolicy.h"
 #include "FolioControlledInvocation.h"
 #include "FolioModule.h"
+#include "FolioRowActions.h"
 #include "FolioThreading.h"
 
 #include "INotifyFieldValueChanged.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "UObject/ObjectKey.h"
 #include "UObject/UnrealType.h"
 #include "UObject/TextProperty.h"
 
@@ -19,6 +21,7 @@
 #include <RmlUi/Core/EventListener.h>
 #include <RmlUi/Core/Math.h>
 #include <RmlUi/Core/StringUtilities.h>
+#include <cstdint>
 
 namespace
 {
@@ -194,6 +197,9 @@ namespace
 	using FLeaf = FFolioObjectModel::FLeaf;
 	using FRow = FFolioObjectModel::FRow;
 
+	// Scope tokens across bindings and documents so a positional alias cannot cross models.
+	std::atomic<uint64> NextRowOccurrence{1};
+
 	TUniquePtr<FLeaf> MakeLeaf(FProperty* Property, int32 Depth);
 	bool ResetLeaf(FLeaf& Leaf);
 	bool ReadLeaf(FLeaf& Leaf, const void* Container, UObject* Parent);
@@ -264,7 +270,7 @@ namespace
 	 * {row, member} for a member, and an empty address when the length moved, which means all of it.
 	 */
 	bool RefreshRows(FArrayField& Field, const void* ArrayPtr, UObject* Parent,
-		TArray<Rml::DataAddress>* Changed = nullptr)
+		TArray<Rml::DataAddress>* Changed = nullptr, bool* bMembershipChanged = nullptr)
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(FolioObjectModel::RefreshRows);
 
@@ -283,6 +289,11 @@ namespace
 		{
 			Field.Rows.Add(MakeRow(Field));
 			bMoved = true;
+		}
+
+		if (bMoved && bMembershipChanged && Field.Element == FArrayField::EElement::Object)
+		{
+			*bMembershipChanged = true;
 		}
 
 		if (bMoved && Changed)
@@ -311,6 +322,24 @@ namespace
 			if (Field.Element == FArrayField::EElement::Object)
 			{
 				UObject* Object = CastFieldChecked<FObjectProperty>(Field.Property->Inner)->GetObjectPropertyValue(Element);
+				if (!::IsValid(Object))
+				{
+					Object = nullptr;
+				}
+				if (Row.Source.Get() != Object || (!Object && Row.Occurrence != 0))
+				{
+					Row.Source = Object;
+					Row.Occurrence = Object ? NextRowOccurrence.fetch_add(1, std::memory_order_relaxed) : 0;
+					bMoved = true;
+					if (bMembershipChanged)
+					{
+						*bMembershipChanged = true;
+					}
+					if (Changed)
+					{
+						Changed->Add(Rml::DataAddress{ Rml::DataAddressEntry(Index) });
+					}
+				}
 				Element = Object;
 				Owner = Object;
 			}
@@ -540,6 +569,17 @@ struct FFolioObjectModel::FDefinitions
 		explicit FRowDefinition(FDefinitions& InOwner)
 			: VariableDefinition(Rml::DataVariableType::Struct), Owner(InOwner) {}
 
+		bool Get(void* Ptr, Rml::Variant& Variant) override
+		{
+			const uint64 Occurrence = static_cast<FRow*>(Ptr)->Occurrence;
+			if (!Occurrence)
+			{
+				return false;
+			}
+			Variant = static_cast<std::uint64_t>(Occurrence);
+			return true;
+		}
+
 		Rml::DataVariable Child(void* Ptr, const Rml::DataAddressEntry& Address) override
 		{
 			return Owner.FindMember(static_cast<FRow*>(Ptr)->Members, Address);
@@ -686,6 +726,129 @@ struct FFolioObjectModel::FDefinitions
 	FVoidDefinition Gone;
 };
 
+/** One listener per live object and reflected field, shared across every position in this binding. */
+struct FFolioObjectModel::FRowObservers
+{
+	using FWatchKey = TPair<TObjectKey<UObject>, FName>;
+	struct FPosition
+	{
+		FArrayField* Array;
+		int32 Index;
+		FLeaf* Member;
+	};
+	struct FWatch
+	{
+		UE::FieldNotification::FFieldId Id;
+		FDelegateHandle Handle;
+		TArray<FPosition, TInlineAllocator<1>> Positions;
+	};
+	TMap<FWatchKey, FWatch> Watches;
+	TSet<FWatchKey> Pending;
+
+	static void Detach(const FWatchKey& Member, const FWatch& Watch)
+	{
+		if (auto* Notifier = Cast<INotifyFieldValueChanged>(Member.Key.ResolveObjectPtr()))
+		{
+			Notifier->RemoveFieldValueChangedDelegate(Watch.Id, Watch.Handle);
+		}
+	}
+
+	~FRowObservers()
+	{
+		for (const auto& [Key, Watch] : Watches)
+		{
+			Detach(Key, Watch);
+		}
+	}
+
+	void AddPosition(UObject& Object, INotifyFieldValueChanged& Notifier, FPosition Position)
+	{
+		const FWatchKey Key(&Object, Position.Member->Property->GetFName());
+		FWatch* Watch = Watches.Find(Key);
+		if (!Watch)
+		{
+			const auto Id = Notifier.GetFieldNotificationDescriptor().GetField(Object.GetClass(), Key.Value);
+			if (!Id.IsValid())
+			{
+				return;
+			}
+			const auto Subscription = Notifier.AddFieldValueChangedDelegate(Id,
+				INotifyFieldValueChanged::FFieldValueChangedDelegate::CreateLambda(
+					[this, Key](UObject*, UE::FieldNotification::FFieldId) { Pending.Add(Key); }));
+			if (!Subscription.IsValid())
+			{
+				return;
+			}
+			Watch = &Watches.Add(Key);
+			Watch->Id = Id;
+			Watch->Handle = Subscription;
+		}
+		Watch->Positions.Add(Position);
+	}
+
+	void Reconcile(const TArray<TUniquePtr<FArrayField>>& Arrays)
+	{
+		// Old positions can point into retired rows. Replace every position before consuming any
+		// pending notification, keeping subscriptions whose objects survived a move.
+		for (auto& [Key, Watch] : Watches)
+		{
+			Watch.Positions.Reset();
+		}
+		for (const auto& Array : Arrays)
+		{
+			if (Array->Element != FArrayField::EElement::Object)
+			{
+				continue;
+			}
+			for (int32 Index = 0; Index < Array->Rows.Num(); ++Index)
+			{
+				const FRow& Row = *Array->Rows[Index];
+				UObject* Object = Row.Source.Get();
+				if (auto* Notifier = Cast<INotifyFieldValueChanged>(Object))
+				{
+					for (const auto& Member : Row.Members)
+					{
+						AddPosition(*Object, *Notifier, {Array.Get(), Index, Member.Get()});
+					}
+				}
+			}
+		}
+		for (auto It = Watches.CreateIterator(); It; ++It)
+		{
+			if (It.Value().Positions.IsEmpty())
+			{
+				Detach(It.Key(), It.Value());
+				Pending.Remove(It.Key());
+				It.RemoveCurrent();
+			}
+		}
+	}
+
+	bool Flush(Rml::DataModelHandle& Model)
+	{
+		bool bChanged = false;
+		for (const FWatchKey& Member : Pending)
+		{
+			UObject* Object = Member.Key.ResolveObjectPtr();
+			if (!Object)
+			{
+				continue;
+			}
+			for (const FPosition& Position : Watches.FindChecked(Member).Positions)
+			{
+				if (ReadLeaf(*Position.Member, Object, Object))
+				{
+					Model.DirtyAddress({Rml::DataAddressEntry(Position.Array->Name), Rml::DataAddressEntry(Position.Index),
+						Rml::DataAddressEntry(Position.Member->Name)});
+					bChanged = true;
+				}
+			}
+		}
+		Pending.Reset();
+		return bChanged;
+	}
+};
+
 FFolioObjectModel::FFolioObjectModel()
 	: Definitions(MakeUnique<FDefinitions>())
 {
@@ -695,6 +858,10 @@ FFolioObjectModel::~FFolioObjectModel()
 {
 	FOLIO_RML_SCOPE();
 	SetActive(false);
+	if (RowActions)
+	{
+		RowActions->Retire();
+	}
 	if (EventRoot)
 	{
 		EventRoot->RemoveEventListener(Rml::EventId::Change, this, true);
@@ -716,12 +883,22 @@ void FFolioObjectModel::SetActive(const bool bActive)
 	{
 		++Delivery->Generation;
 		Delivery->bActive = bActive;
+		if (RowActions)
+		{
+			RowActions->SetActive(bActive);
+		}
 	}
 }
 
 bool FFolioObjectModel::IsDispatching()
 {
 	return bDispatchingFolioModel;
+}
+
+bool FFolioObjectModel::InvokeRow(UObject* Object, UFunction* Method)
+{
+	TGuardValue<bool> Guard(bDispatchingFolioModel, true);
+	return Folio::InvokeControlled(Object, Method, {});
 }
 
 bool FFolioObjectModel::Mount(Rml::Context* Context, const FString& InModelName, UObject* InSource,
@@ -835,6 +1012,12 @@ bool FFolioObjectModel::Mount(Rml::Context* Context, const FString& InModelName,
 		}
 	}
 
+	ReconcileRows();
+	if (bRestricted && ArrayFields.ContainsByPredicate([](const auto& Array)
+		{ return Array->Element == FArrayField::EElement::Object; }))
+	{
+		RowActions = FFolioRowActions::Mount(Context, Constructor, *this);
+	}
 	Handle = Constructor.GetModelHandle();
 	if (bRestricted)
 	{
@@ -889,6 +1072,8 @@ bool FFolioObjectModel::Mount(Rml::Context* Context, const FString& InModelName,
 				INotifyFieldValueChanged::FFieldValueChangedDelegate::CreateLambda(
 					[Raw](UObject*, UE::FieldNotification::FFieldId)
 					{
+						// Invalidate outstanding gestures before the next game-thread mirror update.
+						++Raw->Revision;
 						Raw->bPending = true;
 					}));
 		}
@@ -1096,10 +1281,14 @@ bool FFolioObjectModel::Tick()
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(FolioObjectModel::Tick);
 
+	if (bPolling && !Source.IsValid())
+	{
+		bPolling = false;
+	}
 	bool bWasNotified = false;
 	for (TUniquePtr<FField>& Field : Fields)
 	{
-		if (Field->bPending || Field->bEdited)
+		if (Field->bPending || Field->bEdited || bPolling)
 		{
 			Field->bPending = false;
 			if ((Refresh(*Field) || Field->bEdited) && Handle)
@@ -1113,7 +1302,7 @@ bool FFolioObjectModel::Tick()
 
 	for (TUniquePtr<FArrayField>& Field : ArrayFields)
 	{
-		if (Field->bPending)
+		if (Field->bPending || bPolling)
 		{
 			Field->bPending = false;
 			if (RefreshAndDirty(*Field) && Handle)
@@ -1123,34 +1312,30 @@ bool FFolioObjectModel::Tick()
 		}
 	}
 
-	if (!bPolling || !Handle)
+	ReconcileRows();
+	if (RowObservers && Handle)
 	{
-		return bWasNotified;
+		bWasNotified |= RowObservers->Flush(Handle);
 	}
-
-	if (!Source.IsValid())
+	if (RowActions && bWasNotified)
 	{
-		// The source was collected. Stop rather than read a stale object every frame.
-		bPolling = false;
-		return bWasNotified;
+		RowActions->ReconcileFocus();
 	}
+	return bWasNotified;
+}
 
-	bool bMoved = false;
-	for (TUniquePtr<FField>& Field : Fields)
+void FFolioObjectModel::ReconcileRows()
+{
+	if (!bRowsChanged)
 	{
-		if (Refresh(*Field))
-		{
-			Handle.DirtyVariable(Field->Name);
-			bMoved = true;
-		}
+		return;
 	}
-
-	for (TUniquePtr<FArrayField>& Field : ArrayFields)
+	if (!RowObservers)
 	{
-		bMoved |= RefreshAndDirty(*Field);
+		RowObservers = MakeUnique<FRowObservers>();
 	}
-
-	return bMoved || bWasNotified;
+	RowObservers->Reconcile(ArrayFields);
+	bRowsChanged = false;
 }
 
 bool FFolioObjectModel::Refresh(FField& Field)
@@ -1178,7 +1363,20 @@ bool FFolioObjectModel::Refresh(FArrayField& Field, TArray<Rml::DataAddress>* Ch
 		return false;
 	}
 
-	return RefreshRows(Field, Field.Property->ContainerPtrToValuePtr<void>(Object), Object, Changed);
+	bool bMembershipChanged = false;
+	const uint64 Revision = Field.Revision.load();
+	const bool bMoved = RefreshRows(Field, Field.Property->ContainerPtrToValuePtr<void>(Object), Object, Changed, &bMembershipChanged);
+	Field.MirroredRevision = Revision;
+	if (bMembershipChanged)
+	{
+		bRowsChanged = true;
+		if (bPolling)
+		{
+			// A plain object's list has no structural notification to advance its revision.
+			Field.MirroredRevision = ++Field.Revision;
+		}
+	}
+	return bMoved;
 }
 
 bool FFolioObjectModel::RefreshAndDirty(FArrayField& Field)
@@ -1328,6 +1526,7 @@ bool FFolioObjectModel::ApplyWrite(FField& Field, const Rml::Variant& Value, con
 
 void FFolioObjectModel::Unsubscribe()
 {
+	RowObservers.Reset();
 	if (INotifyFieldValueChanged* Notifier = Cast<INotifyFieldValueChanged>(Source.Get()))
 	{
 		for (TUniquePtr<FField>& Field : Fields)

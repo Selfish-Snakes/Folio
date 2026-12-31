@@ -448,6 +448,11 @@ namespace Folio::BindingTests
 			Test.TestEqual(TEXT("[Reject] No listener on the previous source"), A->ListenerCount(), 0);
 			Test.TestEqual(TEXT("[Reject] Independent source remains bound"), B->ListenerCount(), 1);
 			Test.TestEqual(TEXT("[Reject] No document bar can show A or the sample"), Width(Surface.Host()), -1);
+			if constexpr (std::is_same_v<TSurface, FWorldPanel>)
+			{
+				View.FocusDocument();
+				Test.TestFalse(TEXT("[Reject] A missing world document cannot take focus"), View.IsFocused());
+			}
 			if constexpr (!std::is_same_v<TSurface, FMarker>)
 			{
 				Click(Surface);
@@ -470,8 +475,19 @@ namespace Folio::BindingTests
 				Click(Surface);
 				Test.TestEqual(TEXT("[Recovery] B receives exactly one action"), B->Clicks, 1);
 			}
+			if constexpr (std::is_same_v<TSurface, FWorldPanel>)
+			{
+				View.FocusDocument();
+				Test.TestTrue(TEXT("[Recovery] The restored world document can take focus"), View.IsFocused());
+			}
 
 			View.UnbindAllViewModels();
+			if constexpr (std::is_same_v<TSurface, FWorldPanel>)
+			{
+				Test.TestFalse(TEXT("[Clear] Removing a focused document releases focus"), View.IsFocused());
+				View.FocusDocument();
+				Test.TestFalse(TEXT("[Clear] An empty panel cannot recapture focus"), View.IsFocused());
+			}
 			Surface.Release();
 			Surface.Rebuild();
 			Test.TestEqual(TEXT("[Pool] Explicitly cleared names stay free of sample values"), Width(Surface.Host()), -1);

@@ -9,7 +9,12 @@ namespace
 {
 	// The module owns descriptions, never classes or instances. A reinstanced Blueprint cannot
 	// inherit a grant through a recycled address.
-	using FClassCommands = TMap<TObjectKey<const UClass>, TArray<FFolioCommand>>;
+	struct FRegisteredClass
+	{
+		TArray<FFolioCommand> Commands;
+		FFolioCommandPolicy::FRowIdentity RowIdentity;
+	};
+	using FClassCommands = TMap<TObjectKey<const UClass>, FRegisteredClass>;
 
 	FClassCommands& CommandsByClass()
 	{
@@ -88,8 +93,9 @@ namespace
 		case V::INT:
 		case V::UINT:
 		case V::INT64:
-		case V::UINT64:
 			return Value.GetInto(Result) && FMath::IsFinite(Result);
+		case V::UINT64: // Reserved for a repeated object's occurrence. Never pass it to a parent command.
+			return false;
 		default:
 			return false;
 		}
@@ -166,11 +172,13 @@ namespace
 	}
 }
 
-bool FFolioCommandPolicy::Register(UClass* Class, TArray<FFolioCommandDeclaration> Declarations)
+bool FFolioCommandPolicy::Register(UClass* Class, TArray<FFolioCommandDeclaration> Declarations, FRowIdentity RowIdentity)
 {
 	check(IsInGameThread());
 	if (!Class) { return false; }
-	TArray<FFolioCommand>& Commands = CommandsByClass().FindOrAdd(Class);
+	auto& Registration = CommandsByClass().FindOrAdd(Class);
+	Registration.RowIdentity = MoveTemp(RowIdentity);
+	auto& Commands = Registration.Commands;
 	Commands.Reset(Declarations.Num());
 	for (const auto& Declaration : Declarations)
 	{
@@ -181,6 +189,17 @@ bool FFolioCommandPolicy::Register(UClass* Class, TArray<FFolioCommandDeclaratio
 		}
 	}
 	return true;
+}
+
+TOptional<FString> FFolioCommandPolicy::GetRowIdentity(const UObject& Row)
+{
+	check(IsInGameThread());
+	const auto* Entry = CommandsByClass().Find(Row.GetClass());
+	if (!Entry) { return {}; }
+	if (!Entry->RowIdentity) { return FString(); }
+	FString Key = Entry->RowIdentity(Row);
+	if (Key.IsEmpty()) { return {}; }
+	return Key;
 }
 
 void FFolioCommandPolicy::Unregister(UClass* Class)
@@ -202,7 +221,7 @@ const TArray<FFolioCommand>& FFolioCommandPolicy::GetCommands(const UClass* Clas
 {
 	static const TArray<FFolioCommand> Empty;
 	const auto* Commands = CommandsByClass().Find(Class);
-	return Commands ? *Commands : Empty;
+	return Commands ? Commands->Commands : Empty;
 }
 
 const FFolioCommand* FFolioCommandPolicy::Find(const UClass* Class, const FName Method)

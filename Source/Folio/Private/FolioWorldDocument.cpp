@@ -699,7 +699,8 @@ bool UFolioWorldDocument::IsTakingText() const
 
 void UFolioWorldDocument::FocusDocument()
 {
-	if (!Host || !Host->IsInputActive())
+	Rml::ElementDocument* Document = Host && Host->IsInputActive() ? Host->GetDocument() : nullptr;
+	if (!Document)
 	{
 		return;
 	}
@@ -708,14 +709,7 @@ void UFolioWorldDocument::FocusDocument()
 
 	// The document itself, so the first direction moves to something rather than nowhere. RmlUi
 	// navigates from whatever holds focus, and a document with none swallows the first press.
-	if (Host.IsValid())
-	{
-		if (Rml::ElementDocument* Document = Host->GetDocument())
-		{
-			Document->Focus();
-		}
-	}
-
+	Document->Focus();
 	UpdateKeyboardFocus();
 }
 
@@ -994,7 +988,7 @@ FString UFolioWorldDocument::GetElementValue(const FString& ElementId) const
 void UFolioWorldDocument::UpdateKeyboardFocus()
 {
 	const UWorld* World = GetWorld();
-	const bool bLive = Host.IsValid() && Host->IsInputActive() && World && World->IsGameWorld();
+	const bool bLive = Host.IsValid() && Host->IsInputActive() && Host->GetDocument() && World && World->IsGameWorld();
 
 	// Two ways in. Focused outright, the document owns directional input; pulled in by a text field, it
 	// owns only what a field needs and the player can still walk away mid-word.

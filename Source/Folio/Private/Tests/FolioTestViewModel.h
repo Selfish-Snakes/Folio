@@ -69,6 +69,71 @@ private:
 	UE::FieldNotification::FFieldMulticastDelegate Notifications;
 };
 
+UCLASS(NotBlueprintable, Hidden)
+class UFolioRowTestModel : public UFolioTestViewModel
+{
+	GENERATED_BODY()
+
+public:
+	UPROPERTY(BlueprintReadOnly, FieldNotify, Category = "Folio")
+	bool Ready = false;
+
+	void SetReady(const bool bValue)
+	{
+		Ready = bValue;
+		BroadcastFieldValueChanged(FFieldNotificationClassDescriptor::Ready);
+	}
+
+	int32 Joins = 0;
+	FSimpleDelegate OnJoin;
+
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	void RequestSelect() { ++Joins; }
+
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	void RequestJoin()
+	{
+		++Joins;
+		OnJoin.ExecuteIfBound();
+	}
+
+	int32 Subscriptions = 0;
+	virtual FDelegateHandle AddFieldValueChangedDelegate(UE::FieldNotification::FFieldId Field,
+		FFieldValueChangedDelegate Delegate) override
+	{
+		++Subscriptions;
+		return Super::AddFieldValueChangedDelegate(Field, MoveTemp(Delegate));
+	}
+};
+
+UCLASS(NotBlueprintable, Hidden)
+class UFolioListTestModel : public UFolioTestViewModel
+{
+	GENERATED_BODY()
+
+public:
+	UPROPERTY(BlueprintReadOnly, FieldNotify, Category = "Folio")
+	TArray<TObjectPtr<UFolioRowTestModel>> Rows;
+
+	UPROPERTY(BlueprintReadOnly, FieldNotify, Category = "Folio")
+	TArray<TObjectPtr<UFolioRowTestModel>> MoreRows;
+
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	void RequestSelect(int32 Value) { Score = Value; }
+
+	void SetRows(TArray<TObjectPtr<UFolioRowTestModel>> Values)
+	{
+		Rows = MoveTemp(Values);
+		BroadcastFieldValueChanged(FFieldNotificationClassDescriptor::Rows);
+	}
+
+	void SetMoreRows(TArray<TObjectPtr<UFolioRowTestModel>> Values)
+	{
+		MoreRows = MoveTemp(Values);
+		BroadcastFieldValueChanged(FFieldNotificationClassDescriptor::MoreRows);
+	}
+};
+
 /** A control asks for an edit. The owner decides if the published value changes. */
 UCLASS(NotBlueprintable, Hidden)
 class UFolioRangeTestModel : public UFolioTestViewModel

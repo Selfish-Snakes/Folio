@@ -3,10 +3,10 @@
  * can be tested against a string and an offset.
  */
 
-import { commandParameters, Field, Schema } from '../data/schema';
+import { commandParameters, Field, rowCommands, rowDescription, rowSource, Schema } from '../data/schema';
 import { assetItems, AssetSource } from '../edit/assets';
 import { findRules, Range } from '../edit/rcss';
-import { parseRml } from '../edit/rml';
+import { elementContaining, parseRml } from '../edit/rml';
 import { Alias, callAt, classify, Context, RcssContext, Span } from './context';
 import { attributeInfo, attributesFor, ELEMENTS, EVENTS } from './markup';
 import { describeProperty, functionsFor, keywordsFor, propertyNames, vocabulary } from './vocabulary';
@@ -59,7 +59,7 @@ function typeOf(schema: Schema, field: Field): Resolved {
 
 function elementOf(schema: Schema, array: Resolved | null): Resolved | null {
 	if (!array || array.kind !== 'array') return null;
-	const struct = array.field.of ? schema.structs?.[array.field.of] : undefined;
+	const struct = rowDescription(schema, array.field);
 	if (struct && array.field.of) return { kind: 'struct', name: array.field.of, fields: struct.fields };
 	return { kind: 'scalar', type: array.field.of ?? 'string' };
 }
@@ -195,6 +195,11 @@ function completeValue(text: string, context: Extract<Context, { kind: 'value' }
 	return [];
 }
 
+function clickRow(text: string, context: Extract<Context, { kind: 'expression' }>, schema: Schema) {
+	if (context.attribute !== 'data-event-click' || !schema.objects || !schema.restricted) return;
+	return rowSource(elementContaining(parseRml(text), context.expressionStart));
+}
+
 function completeExpression(text: string, context: Extract<Context, { kind: 'expression' }>, sources: Sources): Item[] {
 	const range = context.word;
 	if (context.piped) return TRANSFORMS.map((name) => ({ label: name, kind: 'function', insert: name, range }));
@@ -221,6 +226,13 @@ function completeExpression(text: string, context: Extract<Context, { kind: 'exp
 					const insert = commandSnippet(name, parameters, schema.enumTokens?.[name]);
 					const detail = `(${commandParameters(schema, name)?.join(', ')})`;
 					items.push({ label: name, kind: 'command', insert, snippet: true, range, detail, preferred: true });
+				}
+				const row = clickRow(text, context, schema);
+				if (row && !text.slice(context.expressionStart, range.from).trim()) {
+					for (const name of rowCommands(schema, row)) {
+						const insert = `${name}(${row.alias})`;
+						items.push({ label: name, kind: 'command', insert, range, detail: insert, preferred: true });
+					}
 				}
 			}
 		}
@@ -320,7 +332,7 @@ export function hover(text: string, offset: number, language: 'rml' | 'rcss', so
 			if (!name || !context.scope.model) return null;
 			const schema = sources.schema(context.scope.model);
 			if (!schema) return null;
-			const command = commandParameters(schema, name);
+			const command = commandParameters(schema, name, clickRow(text, context, schema));
 			if (command && context.source === 'event' && !context.path.length) return { markdown: `\`${name}(${command.join(', ')})\`\n\nA command on \`${context.scope.model}\`.`, range: context.word };
 			const parent = resolvePath(schema, context.scope.aliases, context.path);
 			let field: Field | undefined;
@@ -372,7 +384,7 @@ export function signature(text: string, offset: number, sources: Sources = NO_SO
 	const call = callAt(text, offset, context.expressionStart);
 	if (!call) return null;
 	const schema = sources.schema(context.scope.model);
-	const parameters = schema && commandParameters(schema, call.command);
+	const parameters = schema && commandParameters(schema, call.command, clickRow(text, context, schema));
 	if (!parameters) return null;
 	return { label: `${call.command}(${parameters.join(', ')})`, parameters, active: Math.min(call.argument, Math.max(0, parameters.length - 1)) };
 }

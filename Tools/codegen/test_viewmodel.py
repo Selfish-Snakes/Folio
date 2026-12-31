@@ -1,9 +1,48 @@
+import pathlib
+import tempfile
 import unittest
 
-from viewmodel import generate_from_schema
+from viewmodel import check_documents, generate_from_schema
 
 
 class CommandTypes(unittest.TestCase):
+    def test_object_rows_keep_their_own_class_and_commands(self):
+        schema = {
+            "model": "menu", "restricted": True,
+            "fields": {"Entries": {"type": "array", "of": "UEntry"}},
+            "objects": {"UEntry": {"fields": {"Label": {"type": "text"}}, "commands": {"Choose": []}}},
+            "documents": ["menu.rml"],
+        }
+        source, problems = generate_from_schema(schema, "menu.json", "")
+        self.assertEqual(problems, [])
+        self.assertIn("class UEntry;", source)
+        self.assertIn("TArray<TObjectPtr<UEntry>> Entries;", source)
+        self.assertNotIn("void Choose(", source)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            template = '<div data-for="entry : Entries"><button data-event-click="Choose(entry)">{{ entry.Label }}</button></div>'
+            for markup, valid in [
+                (template, True),
+                (template.replace("Choose(entry)", "  Choose ( entry ) ;"), True),
+                (template.replace("entry : Entries", "entry, index : Entries"), True),
+                (template.replace("Choose(entry)", "Choose(Entries[0])"), False),
+                (template.replace("Choose(entry)", "Choose(entry, 1)"), False),
+                (template.replace("Choose(entry)", "Choose(entry); Choose(entry)"), False),
+                (template.replace("Choose(entry)", "Unknown(entry)"), False),
+                (template.replace("entry", "true"), False),
+                (template.replace("entry", "false"), False),
+                (template.replace("Choose(entry)", "entry.Choose()"), False),
+                (template.replace("click", "change"), False),
+                ('<div data-for="entry : Entries">' + template + '</div>', False),
+                ('<div data-for="Entries">' + template + '</div>', False),
+                ('<div data-for="outer, entry : Entries">' + template + '</div>', False),
+                ('<button data-event-click="Choose(entry)"/>' + template, False),
+            ]:
+                wrapped = '<body data-model="menu">' + markup + '</body>'
+                (root / "menu.rml").write_text(wrapped, encoding="utf-8")
+                self.assertEqual(check_documents(schema, root) == [], valid, markup)
+
     def test_symbolic_enum_uses_the_same_argument_type_as_a_string(self):
         schema = {
             "model": "menu", "restricted": True,

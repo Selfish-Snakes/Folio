@@ -103,60 +103,97 @@ namespace
 			&& !Property.IsA<FMapProperty>() && !Property.IsA<FSetProperty>();
 	}
 
-	void DescribeStruct(const UScriptStruct& Struct, const TSharedRef<FJsonObject>& Structs);
-
-	/** Describes an array, adding the struct its rows hold to Structs, and any struct a list inside those rows holds. */
-	TSharedRef<FJsonObject> DescribeArray(const FArrayProperty& Array, const TSharedRef<FJsonObject>& Structs)
+	struct FSchemaRows
 	{
-		TSharedRef<FJsonObject> Field = MakeShared<FJsonObject>();
-		Field->SetStringField(TEXT("type"), TEXT("array"));
+		TSharedRef<FJsonObject> Structs = MakeShared<FJsonObject>();
+		TSharedRef<FJsonObject> Objects = MakeShared<FJsonObject>();
 
-		if (const FStructProperty* Inner = CastField<FStructProperty>(Array.Inner))
+		TSharedRef<FJsonObject> DescribeArray(const FArrayProperty& Array, const UClass* ControlledRoot = nullptr)
 		{
-			Field->SetStringField(TEXT("of"), Inner->Struct->GetStructCPPName());
-			DescribeStruct(*Inner->Struct, Structs);
-		}
-		else
-		{
-			const FString Type = ScalarType(*Array.Inner);
-			Field->SetStringField(TEXT("of"), Type.IsEmpty() ? TEXT("string") : Type);
-		}
+			TSharedRef<FJsonObject> Field = MakeShared<FJsonObject>();
+			Field->SetStringField(TEXT("type"), TEXT("array"));
 
-		return Field;
-	}
-
-	void DescribeStruct(const UScriptStruct& Struct, const TSharedRef<FJsonObject>& Structs)
-	{
-		const FString Name = Struct.GetStructCPPName();
-		if (Structs->HasField(Name))
-		{
-			return;
-		}
-
-		// Claimed before the members are walked, so a struct whose rows hold more of itself stops here.
-		TSharedRef<FJsonObject> Out = MakeShared<FJsonObject>();
-		Structs->SetObjectField(Name, Out);
-
-		TSharedRef<FJsonObject> Fields = MakeShared<FJsonObject>();
-		for (TFieldIterator<FProperty> It(&Struct); It; ++It)
-		{
-			// A list inside a row is bound like one on the model. An array of arrays, a map or a set has no shape a document can bind.
-			if (const FArrayProperty* Array = CastField<FArrayProperty>(*It))
+			if (const FStructProperty* Inner = CastField<FStructProperty>(Array.Inner))
 			{
-				if (Array->Inner && !Array->Inner->IsA<FArrayProperty>() && !Array->Inner->IsA<FMapProperty>()
-					&& !Array->Inner->IsA<FSetProperty>())
+				const FString Name = Inner->Struct->GetStructCPPName();
+				Field->SetStringField(TEXT("of"), Name);
+				DescribeMembers(*Inner->Struct, Name, *Structs);
+			}
+			else if (const FObjectProperty* Object = CastField<FObjectProperty>(Array.Inner))
+			{
+				const UClass& Class = *Object->PropertyClass;
+				const FString Name = Class.GetPrefixCPP() + Class.GetName();
+				Field->SetStringField(TEXT("of"), Name);
+				DescribeMembers(Class, Name, *Objects);
+				if (ControlledRoot)
 				{
-					Fields->SetObjectField(It->GetName(), DescribeArray(*Array, Structs));
+					DescribeRowCommands(*ControlledRoot, Class, *Objects->GetObjectField(Name));
 				}
 			}
-			else if (!It->IsA<FMapProperty>() && !It->IsA<FSetProperty>())
+			else
 			{
-				Fields->SetObjectField(It->GetName(), DescribeScalar(**It));
+				const FString Type = ScalarType(*Array.Inner);
+				Field->SetStringField(TEXT("of"), Type.IsEmpty() ? TEXT("string") : Type);
 			}
+			return Field;
 		}
 
-		Out->SetObjectField(TEXT("fields"), Fields);
-	}
+		void DescribeMembers(const UStruct& Type, const FString& Name, FJsonObject& Types)
+		{
+			if (Types.HasField(Name))
+			{
+				return;
+			}
+			// Register first because a row may itself contain a list of the same type.
+			TSharedRef<FJsonObject> Row = MakeShared<FJsonObject>();
+			Types.SetObjectField(Name, Row);
+			TSharedRef<FJsonObject> Fields = MakeShared<FJsonObject>();
+			const bool bObject = Type.IsA<UClass>();
+			for (TFieldIterator<FProperty> It(&Type); It; ++It)
+			{
+				if (bObject && !IsPublished(**It))
+				{
+					continue;
+				}
+				if (const FArrayProperty* Array = CastField<FArrayProperty>(*It))
+				{
+					if (Array->Inner && !Array->Inner->IsA<FArrayProperty>() && !Array->Inner->IsA<FMapProperty>()
+						&& !Array->Inner->IsA<FSetProperty>())
+					{
+						Fields->SetObjectField(It->GetName(), DescribeArray(*Array));
+					}
+				}
+				else if (!It->IsA<FMapProperty>() && !It->IsA<FSetProperty>())
+				{
+					Fields->SetObjectField(It->GetName(), DescribeScalar(**It));
+				}
+			}
+			Row->SetObjectField(TEXT("fields"), Fields);
+		}
+
+		static void DescribeRowCommands(const UClass& Root, const UClass& Class, FJsonObject& Row)
+		{
+			TArray<FName> Methods;
+			for (const FFolioCommand& Command : FFolioCommandPolicy::GetCommands(&Class))
+			{
+				if (Command.Parameters.IsEmpty() && !FFolioCommandPolicy::Find(&Root, Command.Method))
+				{
+					Methods.Add(Command.Method);
+				}
+			}
+			if (Methods.IsEmpty())
+			{
+				return;
+			}
+			Methods.Sort(FNameLexicalLess());
+			TSharedRef<FJsonObject> Commands = MakeShared<FJsonObject>();
+			for (FName Method : Methods)
+			{
+				Commands->SetArrayField(Method.ToString(), TArray<TSharedPtr<FJsonValue>>{});
+			}
+			Row.SetObjectField(TEXT("commands"), Commands);
+		}
+	};
 
 	/** A command's parameter as the schema writes it, or empty when a document could not pass it. */
 	FString DescribeParameter(const FProperty& Property)
@@ -322,7 +359,7 @@ namespace
 		}
 		const TSharedPtr<FJsonObject> Mock = LoadJson(UiRoot / TEXT("mock") / (ModelName + TEXT(".json")));
 
-		TSharedRef<FJsonObject> Structs = MakeShared<FJsonObject>();
+		FSchemaRows Rows;
 		TSharedRef<FJsonObject> Fields = MakeShared<FJsonObject>();
 
 		for (const FProperty* Property = Class.PropertyLink; Property; Property = Property->PropertyLinkNext)
@@ -335,7 +372,7 @@ namespace
 			TSharedPtr<FJsonObject> Field;
 			if (const FArrayProperty* Array = CastField<FArrayProperty>(Property))
 			{
-				Field = DescribeArray(*Array, Structs);
+				Field = Rows.DescribeArray(*Array, bControlled ? &Class : nullptr);
 			}
 			else
 			{
@@ -376,9 +413,13 @@ namespace
 			DescribeOrdinaryCommands(Class, *Commands);
 		}
 
-		if (Structs->Values.Num() > 0)
+		if (!Rows.Structs->Values.IsEmpty())
 		{
-			Schema->SetObjectField(TEXT("structs"), Structs);
+			Schema->SetObjectField(TEXT("structs"), Rows.Structs);
+		}
+		if (!Rows.Objects->Values.IsEmpty())
+		{
+			Schema->SetObjectField(TEXT("objects"), Rows.Objects);
 		}
 		Schema->SetObjectField(TEXT("fields"), Fields);
 		if (Commands->Values.Num() > 0)
@@ -457,6 +498,58 @@ static FAutoConsoleCommand GFolioExportViewModelSchemas(
 #undef LOCTEXT_NAMESPACE
 
 #if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFolioSchemaObjectRows, "Folio.Schema.ObjectRowsPublishOnlyExactParameterlessCommands",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFolioSchemaObjectRows::RunTest(const FString&)
+{
+	UClass* RowClass = UFolioSchemaTestSource::StaticClass();
+	UClass* Collection = UFolioSchemaTestCollection::StaticClass();
+	const FString Root = FPaths::ProjectSavedDir() / TEXT("Automation") / FGuid::NewGuid().ToString();
+	ON_SCOPE_EXIT
+	{
+		FFolioCommandPolicy::Unregister(Collection);
+		FFolioCommandPolicy::Unregister(RowClass);
+	};
+	if (!TestTrue(TEXT("[Setup] Select a row method and one with an argument"), FFolioCommandPolicy::Register(RowClass,
+		{{GET_FUNCTION_NAME_CHECKED(UFolioSchemaTestSource, Choose), {}}, {GET_FUNCTION_NAME_CHECKED(UFolioSchemaTestSource, SetPage), {}}})))
+	{
+		return false;
+	}
+
+	const auto Schema = DescribeClass(TEXT("menu"), *Collection, Root, nullptr, true);
+	const auto Fields = Schema->GetObjectField(TEXT("fields"));
+	TestEqual(TEXT("[Scalar] Type retained"), Fields->GetObjectField(TEXT("Counts"))->GetStringField(TEXT("of")), TEXT("int"));
+	TestTrue(TEXT("[Struct] Existing description retained"),
+		Schema->GetObjectField(TEXT("structs"))->HasField(Fields->GetObjectField(TEXT("Positions"))->GetStringField(TEXT("of"))));
+	const FString RowName = Fields->GetObjectField(TEXT("Entries"))->GetStringField(TEXT("of"));
+	TestEqual(TEXT("[Object] Declared row type"), RowName, TEXT("UFolioSchemaTestSource"));
+	const TSharedPtr<FJsonObject>* Objects = nullptr;
+	if (!TestTrue(TEXT("[Object] Object descriptions"), Schema->TryGetObjectField(TEXT("objects"), Objects)))
+	{
+		return false;
+	}
+	const auto Row = (*Objects)->GetObjectField(RowName);
+	const auto Members = Row->GetObjectField(TEXT("fields"));
+	TestTrue(TEXT("[Object] Own and inherited fields"), Members->HasField(TEXT("Label")) && Members->HasField(TEXT("Page")));
+	TestFalse(TEXT("[Object] No internal fields or writes"), Members->HasField(TEXT("PrivateValue")) || Members->GetObjectField(TEXT("Page"))->HasField(TEXT("writable")));
+	const auto Commands = Row->GetObjectField(TEXT("commands"));
+	TestEqual(TEXT("[Row] No unregistered or parameterized methods"), Commands->Values.Num(), 1);
+	TestFalse(TEXT("[Row] No automatic discovery of unregistered methods"),
+		Commands->HasField(GET_FUNCTION_NAME_CHECKED(UFolioSchemaTestSource, ResetPage).ToString()));
+	TestTrue(TEXT("[Row] No method arguments"), Commands->GetArrayField(TEXT("Choose")).IsEmpty());
+	TestFalse(TEXT("[Root] No forwarding"), Schema->HasField(TEXT("commands")));
+	TestFalse(TEXT("[Child] No inherited grant"), (*Objects)->GetObjectField(TEXT("UFolioSchemaTestChild"))->HasField(TEXT("commands")));
+
+	const auto Ordinary = DescribeClass(TEXT("menu"), *Collection, Root, nullptr);
+	TestFalse(TEXT("[Ordinary] No row commands on an uncontrolled root"), Ordinary->GetObjectField(TEXT("objects"))->GetObjectField(RowName)->HasField(TEXT("commands")));
+	FFolioCommandPolicy::Register(Collection, {{GET_FUNCTION_NAME_CHECKED(UFolioSchemaTestCollection, Choose), {}}});
+	const auto Collision = DescribeClass(TEXT("menu"), *Collection, Root, Schema);
+	TestTrue(TEXT("[Collision] Parent command wins"), Collision->GetObjectField(TEXT("commands"))->HasField(TEXT("Choose")));
+	TestFalse(TEXT("[Collision] No row overload"), Collision->GetObjectField(TEXT("objects"))->GetObjectField(RowName)->HasField(TEXT("commands")));
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFolioSchemaControlledCommands, "Folio.Schema.ControlledCommandsMatchRuntime",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

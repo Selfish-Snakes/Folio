@@ -137,6 +137,20 @@ describe('completion', () => {
 });
 
 describe('hover and signatures', () => {
+	it('offers row commands only inside a direct click binding and reads published members', () => {
+		const rows: Sources = { ...sources, schema: () => ({
+			model: 'entries', restricted: true, fields: { Entries: { type: 'array', of: 'UEntry' } },
+			objects: { UEntry: { fields: { Label: { type: 'text' } }, commands: { Choose: [] } } },
+		}) };
+		const prefix = '<div data-model="entries" data-for="entry : Entries">';
+		const [text, offset] = at(prefix + '<button data-event-click="|"/>');
+		expect(complete(text, offset, 'rml', rows).find((item) => item.label === 'Choose')?.insert).toBe('Choose(entry)');
+		expect(labels(prefix + '{{ entry.| }}', 'rml', rows)).toContain('Label');
+		expect(labels(prefix + '<button data-event-change="|"/>', 'rml', rows)).not.toContain('Choose');
+		expect(labels('<button data-model="entries" data-event-click="|"/>', 'rml', rows)).not.toContain('Choose');
+		const [target, cursor] = at(prefix + '<button data-event-click="Choose(|)"/>');
+		expect(signature(target, cursor, rows)?.label).toBe('Choose(entry)');
+	});
 	it('describes properties and bindings', () => {
 		const [sheet, inSheet] = at('.a { na|v: auto; }');
 		expect(hover(sheet, inSheet, 'rcss')?.markdown).toContain('nav-up');

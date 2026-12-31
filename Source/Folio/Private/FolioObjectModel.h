@@ -6,6 +6,9 @@
 #include "FieldNotificationId.h"
 
 #include <RmlUi/Core/DataModelHandle.h>
+#include <atomic>
+
+class FFolioRowActions;
 
 namespace Rml
 {
@@ -134,6 +137,9 @@ public:
 	{
 		TArray<TUniquePtr<FLeaf>> Members;
 		TUniquePtr<FLeaf> Scalar;
+		TWeakObjectPtr<UObject> Source;
+		/** A distinct token for each occupied object slot, including repeated references. */
+		uint64 Occurrence = 0;
 	};
 
 	/**
@@ -156,6 +162,10 @@ public:
 
 		TArray<TUniquePtr<FRow>> Rows;
 
+		/** Notifications can invalidate a gesture while the worker still reads the last mirror. */
+		std::atomic<uint64> Revision{0};
+		uint64 MirroredRevision = 0;
+
 		/** How deep the rows' members sit, so nested structs and lists stop at the same limit wherever they start. */
 		int32 Depth = 1;
 
@@ -167,6 +177,8 @@ public:
 	};
 
 private:
+	friend class FFolioRowActions;
+	static bool InvokeRow(UObject* Object, UFunction* Method);
 
 	/**
 	 * Binds a BlueprintCallable function as a data event callback, so markup can invoke it.
@@ -203,6 +215,9 @@ private:
 	/** Refreshes the array and dirties what moved in it: each changed value, or the whole array if its length moved. */
 	bool RefreshAndDirty(FArrayField& Field);
 
+	/** Reconcile the whole binding at once so a row moving between lists keeps its listeners. */
+	void ReconcileRows();
+
 	/**
 	 * Writes a value from markup back through the property to the source object.
 	 *
@@ -231,11 +246,15 @@ private:
 	Rml::ObserverPtr<Rml::Element> EventRoot;
 
 	struct FDefinitions;
+	struct FRowObservers;
 
 	// Held by pointer so the mirrors keep their addresses as the array grows.
 	TArray<TUniquePtr<FField>> Fields;
 	TArray<TUniquePtr<FArrayField>> ArrayFields;
 	TUniquePtr<FDefinitions> Definitions;
+	TUniquePtr<FRowObservers> RowObservers;
+	TSharedPtr<FFolioRowActions> RowActions;
+	bool bRowsChanged = false;
 
 	int32 Commands = 0;
 	bool bRestricted = false;

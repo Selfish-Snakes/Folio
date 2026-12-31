@@ -32,7 +32,10 @@ class FOLIO_API FFolioCommandPolicy
 {
 public:
 	/** Invalid declarations leave the class controlled with no allowed commands. */
-	static bool Register(UClass* Class, TArray<FFolioCommandDeclaration> Declarations);
+	/** Optional stable key for reusable row objects. Return an empty key to reject the action. */
+	using FRowIdentity = TFunction<FString(const UObject&)>;
+	static bool Register(UClass* Class, TArray<FFolioCommandDeclaration> Declarations, FRowIdentity RowIdentity = {});
+	static TOptional<FString> GetRowIdentity(const UObject& Row);
 	static void Unregister(UClass* Class);
 	static bool IsControlled(const UClass* Class);
 	static const TArray<FFolioCommand>& GetCommands(const UClass* Class);

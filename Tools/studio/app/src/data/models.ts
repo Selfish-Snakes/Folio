@@ -204,6 +204,7 @@ export function knownBindings(): string[] {
 		const fields = model.schema ? model.schema.fields : null;
 		for (const name of Object.keys(fields ?? model.mock ?? {})) names.add(name);
 		for (const struct of Object.values(model.schema?.structs ?? {})) for (const member of Object.keys(struct.fields)) names.add(member);
+		for (const object of Object.values(model.schema?.objects ?? {})) for (const member of Object.keys(object.fields)) names.add(member);
 		for (const command of Object.keys(model.schema?.commands ?? {})) names.add(command);
 	}
 	return [...names].sort();

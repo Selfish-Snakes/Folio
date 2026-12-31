@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Math/Vector2D.h"
 #include "UObject/Object.h"
 
 #include "FolioSchemaTestSource.generated.h"
@@ -45,6 +46,15 @@ public:
 	void SetPage(int32 NewPage) { Page = NewPage; }
 
 	UFUNCTION(BlueprintCallable, Category = "Folio")
+	void Choose() { ++Page; }
+
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	void ResetPage() { Page = 0; }
+
+	UPROPERTY()
+	int32 PrivateValue = 0;
+
+	UFUNCTION(BlueprintCallable, Category = "Folio")
 	void Sort(EFolioSchemaTestOrder Order, bool bAscending) { Page = bAscending ? 0 : static_cast<int32>(Order); }
 };
 
@@ -52,4 +62,26 @@ UCLASS(NotBlueprintable, Hidden)
 class UFolioSchemaTestChild : public UFolioSchemaTestSource
 {
 	GENERATED_BODY()
+};
+
+UCLASS(NotBlueprintable, Hidden)
+class UFolioSchemaTestCollection : public UObject
+{
+	GENERATED_BODY()
+
+public:
+	UPROPERTY(BlueprintReadOnly, Category = "Folio")
+	TArray<TObjectPtr<UFolioSchemaTestSource>> Entries;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Folio")
+	TArray<TObjectPtr<UFolioSchemaTestChild>> OtherEntries;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Folio")
+	TArray<int32> Counts;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Folio")
+	TArray<FVector2D> Positions;
+
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	void Choose() {}
 };

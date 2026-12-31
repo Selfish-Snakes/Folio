@@ -1,6 +1,7 @@
 #include "FolioModule.h"
 
 #include "FolioInputDevice.h"
+#include "FolioDocumentHost.h"
 #include "FolioInsights.h"
 
 #include "FolioCore/FolioFlipbook.h"
@@ -21,6 +22,7 @@
 #include "FolioNavigation.h"
 #include "FolioRenderInterface.h"
 #include "FolioRmlUi.h"
+#include "FolioRowActions.h"
 #include "FolioSystemInterface.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/ConfigCacheIni.h"
@@ -122,6 +124,7 @@ void FFolioModule::StartupModule()
 	}
 
 	Folio::RegisterCore();
+	FFolioRowActions::Register();
 	FFolioWebElement::Register();
 
 	// Folio owns no sound assets, so a revealed character is reported and nothing is played. The
@@ -197,6 +200,12 @@ void FFolioModule::ShutdownModule()
 	HotReload.Reset();
 #endif
 
+	// Shutdown flushes deferred work, including clicks from the final worker frame.
+	Folio::Async::Wait();
+	for (FFolioDocumentHost* Host : FFolioDocumentHost::GetLiveHosts())
+	{
+		Host->SetInputActive(false);
+	}
 	Folio::Async::Shutdown();
 	FFolioInputPreprocessor::Unregister();
 
@@ -208,6 +217,7 @@ void FFolioModule::ShutdownModule()
 
 	if (bRmlInitialised)
 	{
+		FFolioRowActions::Unregister();
 		Rml::Shutdown();
 		bRmlInitialised = false;
 	}

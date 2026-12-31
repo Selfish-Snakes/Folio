@@ -163,3 +163,75 @@ describe('restricted commands', () => {
 		expect(mockFromSchema(schema)).toEqual({ Page: 0, bReady: false, Items: [] });
 	});
 });
+
+describe('restricted object rows', () => {
+	const schema: Schema = {
+		model: 'menu', source: 'reflected', restricted: true,
+		fields: {
+			Entries: { type: 'array', of: 'UEntry' }, Others: { type: 'array', of: 'UOther' },
+			Counts: { type: 'array', of: 'int' }, Points: { type: 'array', of: 'FPoint' }, Title: { type: 'text' },
+		},
+		objects: {
+			UEntry: { fields: { Label: { type: 'text' } }, commands: { Choose: [], Parent: [] } },
+			UOther: { fields: { Value: { type: 'int' } }, commands: { Choose: [], Show: [] } },
+		},
+		structs: { FPoint: { fields: { X: { type: 'float' } } } },
+		commands: { Parent: [], Step: ['int Count'] },
+	};
+	const validateRows = (xml: string, model = schema) => {
+		const use = extractBindings(`<body data-model="menu">${xml}</body>`).get('menu')!;
+		return validate(model, use).filter((issue) => issue.severity === 'error').map((issue) => issue.name);
+	};
+	const button = (expression: string, loop = 'entry : Entries') =>
+		`<button data-for="${loop}" data-event-click="${expression}"/>`;
+
+	it('resolves a bare alias in the nearest loop and reads the declared class fields', () => {
+		expect(validateRows(`<div data-for="entry, n : Entries"><button data-event-click=" Choose ( entry ) ; ">{{ entry.Label }}</button></div>
+			<div data-for="entry : Others"><button data-event-click="Choose(entry)">{{ entry.Value }}</button></div>`)).toEqual([]);
+		expect(validateRows(`<div data-for="entry : Entries">{{ entry.Value }}</div>`)).toEqual(['Entries.Value']);
+		expect(validateRows(button('Show(entry)'))).toEqual(['Show']);
+		expect(validateRows(button('Choose(entry)', 'entry : Counts'))).toEqual(['Choose']);
+		expect(validateRows(button('Choose(entry)', 'entry : Points'))).toEqual(['Choose']);
+		expect(validateRows(button('Choose(entry)'), { ...schema, restricted: false })).toEqual(['Choose']);
+	});
+
+	it.each([
+		'Choose()', 'Choose(entry, 1)', 'Choose(entry.Label)', 'Choose((entry))', 'Choose(it_index)',
+		'Choose(Entries[0])', 'Choose(Entries[it_index])', "Choose('entry')", 'Choose(0)', 'Choose(entry); Parent',
+		'Parent; Choose(entry)', 'Parent(entry)', 'Unknown(entry)', 'Reset(entry)', 'entry.Choose()', 'choose(entry)',
+	])('denies a bad row target or command in %s', (expression) => {
+		expect(validateRows(button(expression)).length).toBeGreaterThan(0);
+	});
+
+	it('keeps parent commands and existing scalar and struct expressions independent', () => {
+		expect(validateRows(button('Parent()') + button('Step(entry)', 'entry : Counts') + button('Step(entry.X)', 'entry : Points'))).toEqual([]);
+		expect(validateRows(button('Step(it_index)'))).toEqual([]);
+	});
+
+	it('never treats an object row as a numeric parent argument, even on a name collision', () => {
+		const collision = { ...schema, commands: { ...schema.commands, Choose: ['int Index'], Scale: ['float Factor'] } };
+		for (const markup of [
+			button('Choose(entry)'), button('Step(entry)'), button('Scale((entry))'), button('Step(it)', 'Entries'),
+			button('Step(Entries[0])'), button('Step(entry); Parent'), '<div data-for="entry : Entries" data-event-change="Step(entry)"/>',
+		]) expect(validateRows(markup, collision), markup).toHaveLength(1);
+		expect(validateRows(button('Step(it_index); Scale(entry.Value)', 'entry : Others'), collision)).toEqual([]);
+		expect(validateRows(button('Choose(4)'), collision)).toEqual([]);
+	});
+
+	it('rejects shadowed names, indices, detached aliases and events other than clicks', () => {
+		for (const markup of [
+			button('Choose(it)', 'Entries'), button('Choose(entry)', 'entry, entry : Entries'),
+			button('Choose(true)', 'true : Entries'), button('Choose(false)', 'false : Entries'),
+			button('Choose(n)', 'entry, n : Entries'), button('Choose(Title)', 'Title : Entries'),
+			button('Choose(entry)', 'entry : Entries[0]'), button('Choose(entry)', 'entry : Entries.Label'),
+			`<div data-for="entry : Entries">${button('Choose(entry)', 'entry : Others')}</div>`,
+			`<div data-for="Entries">${button('Choose(entry)', 'entry : Others')}</div>`,
+			`<div data-for="outer, entry : Entries">${button('Choose(entry)', 'entry : Others')}</div>`,
+			`<div data-for="outer : Entries">${button('Choose(it_index)', 'it_index, n : Others')}</div>`,
+			`<div data-for="entry : Entries">${button('Choose(entry)', 'other : Others')}</div>`,
+			`<div data-alias-entry="Others[0]">${button('Choose(entry)')}</div>`,
+			'<div data-for="entry : Entries"/><button data-event-click="Choose(entry)"/>',
+			'<div data-for="entry : Entries"><button data-event-change="Choose(entry)"/></div>',
+		]) expect(validateRows(markup), markup).toContain('Choose');
+	});
+});
