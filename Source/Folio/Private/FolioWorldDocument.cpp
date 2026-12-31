@@ -167,6 +167,7 @@ void UFolioWorldDocument::OnRegister()
 
 	Host = MakeShared<FFolioDocumentHost>();
 	Host->SetReferencer(this);
+	Host->OnInputCancelled = [this] { CancelPointerInput(); };
 
 	// The cursor belongs to the document, so a reload or a hot reload takes it with it.
 	Host->OnDocumentClosing = [this] { Cursor = nullptr; CursorAt.Reset(); };
@@ -181,7 +182,7 @@ void UFolioWorldDocument::OnRegister()
 
 	// Bound before the document loads, because a document resolves its bindings as it loads and RmlUi
 	// gives no way to attach a model afterwards.
-	ApplyBindings();
+	Bindings.Attach(*Host, this);
 
 	if (!DocumentPath.IsEmpty())
 	{
@@ -193,13 +194,14 @@ void UFolioWorldDocument::OnUnregister()
 {
 	LiveDocuments.RemoveSingleSwap(this);
 
-	// Before the host goes: the sink holds a raw pointer to it, and it is what gives the keyboard back.
-	if (bHoldingFocus)
+	if (Host)
 	{
-		SFolioWorldFocus::Detach(Host.Get());
-		bHoldingFocus = false;
+		Host->Retire([View = Host] { View->Destroy(); });
+		Host->OnInputCancelled = nullptr;
+		Host->OnDocumentClosing = nullptr;
 	}
-
+	Cursor = nullptr;
+	CursorAt.Reset();
 	Host.Reset();
 	ReleaseRecordings();
 	SurfaceTarget.Reset();
@@ -237,13 +239,18 @@ void UFolioWorldDocument::TickComponent(const float DeltaTime, const ELevelTick 
 
 	FOLIO_RML_SCOPE();
 
+	const auto FrameHost = Host;
 	TickInput();
+	if (Host != FrameHost)
+	{
+		return;
+	}
 
 	float RenderScale = 1.0f;
 	const FIntPoint TargetSize = PrepareFrame(RenderScale);
 
 	// Nothing changed otherwise, so the recording from last time still describes the document.
-	if (Host->Update(DeltaTime, 1.0f, RenderScale))
+	if (FrameHost->Update(DeltaTime, 1.0f, RenderScale) && Host == FrameHost)
 	{
 		DrawUpdated(TargetSize);
 	}
@@ -279,17 +286,25 @@ void UFolioWorldDocument::FinishWorkerUpdates(UWorld* World, ELevelTick, float)
 		// Set again by its next tick, so one that stops ticking stops asking for updates.
 		Document->bOnWorker = false;
 
-		FFolioDocumentHost& Host = *Document->Host;
-		if (Host.TakeRequestedUpdate())
+		const auto FrameHost = Document->Host;
+		if (FrameHost->TakeRequestedUpdate())
 		{
 			Document->DrawUpdated(Document->RequestedTargetSize);
+			if (Document->Host != FrameHost)
+			{
+				continue;
+			}
 		}
 
 		Document->TickInput();
+		if (Document->Host != FrameHost)
+		{
+			continue;
+		}
 
 		float RenderScale = 1.0f;
 		Document->RequestedTargetSize = Document->PrepareFrame(RenderScale);
-		Host.RequestUpdate(Document->PendingDeltaTime, 1.0f, RenderScale);
+		FrameHost->RequestUpdate(Document->PendingDeltaTime, 1.0f, RenderScale);
 		Folio::Async::NoteRequest();
 		Document->PendingDeltaTime = 0.0f;
 	}
@@ -302,12 +317,21 @@ void UFolioWorldDocument::TickInput()
 	// Anything no frame is reading any more goes here, on the game thread. See Retired.
 	Retired.RemoveAll([](const TSharedPtr<const FFolioDrawList>& List) { return List.IsUnique(); });
 
-	Host->TickDataModels();
+	const auto FrameHost = Host;
+	FrameHost->TickDataModels();
+	if (Host != FrameHost)
+	{
+		return;
+	}
 
 	// Before the update, so a click and what it changed land in the same frame.
-	if (bPointerFromPlayerView)
+	if (bPointerFromPlayerView && Host->IsInputActive())
 	{
 		TickPlayerPointer();
+		if (Host != FrameHost)
+		{
+			return;
+		}
 	}
 	UpdateKeyboardFocus();
 	UpdateCursor();
@@ -414,7 +438,13 @@ void UFolioWorldDocument::ReleaseRecordings()
 
 void UFolioWorldDocument::MovePointer(const FVector2D SurfaceUV)
 {
-	Rml::Context* Context = Host.IsValid() ? Host->GetContext() : nullptr;
+	FOLIO_RML_SCOPE();
+	if (!Host || !Host->IsInputActive() || !Host->GetDocument())
+	{
+		return;
+	}
+
+	Rml::Context* Context = Host->GetContext();
 	if (!Context)
 	{
 		return;
@@ -434,7 +464,13 @@ void UFolioWorldDocument::MovePointer(const FVector2D SurfaceUV)
 
 	Pointer = Position;
 	Host->MarkDirty(TEXT("pointer move"));
+	const auto InputHost = Host;
+	const uint64 Generation = InputHost->GetInputGeneration();
 	Context->ProcessMouseMove(Position.X, Position.Y, CurrentModifiers());
+	if (Host != InputHost || !InputHost->IsInputActive() || InputHost->GetInputGeneration() != Generation)
+	{
+		return;
+	}
 	Host->GetRawInput().PointerMove(*Context, FVector2f(Position), CurrentModifierKeys());
 }
 
@@ -526,17 +562,51 @@ void UFolioWorldDocument::ClearPointer()
 	if (Rml::Context* Context = Host.IsValid() ? Host->GetContext() : nullptr)
 	{
 		// Without this the last hovered element keeps :hover indefinitely.
-		Host->MarkDirty(TEXT("pointer leave"));
+		const auto InputHost = Host;
+		const uint64 Generation = InputHost->GetInputGeneration();
+		InputHost->MarkDirty(TEXT("pointer leave"));
 		Context->ProcessMouseLeave();
-		Host->GetRawInput().PointerLeave();
+		if (Host == InputHost && InputHost->GetInputGeneration() == Generation)
+		{
+			InputHost->GetRawInput().PointerLeave();
+		}
+	}
+}
+
+void UFolioWorldDocument::CancelPointerInput()
+{
+	const int32 Buttons = HeldButtons;
+	HeldButtons = 0;
+	Pointer.Reset();
+	bFocusRequested = false;
+	bHoldingFocus = false;
+	SFolioWorldFocus::Detach(Host.Get());
+
+	if (Rml::Context* Context = Host->GetContext())
+	{
+		Context->ProcessMouseLeave();
+		for (uint32 Mask = static_cast<uint32>(Buttons); Mask; Mask &= Mask - 1)
+		{
+			Context->ProcessMouseButtonUp(FMath::CountTrailingZeros(Mask), 0);
+		}
+		if (Rml::Element* Focused = Context->GetFocusElement())
+		{
+			Focused->Blur();
+		}
 	}
 }
 
 void UFolioWorldDocument::PressPointer(const FKey Button)
 {
-	Rml::Context* Context = Host.IsValid() ? Host->GetContext() : nullptr;
+	FOLIO_RML_SCOPE();
+	if (!Host || !Host->IsInputActive() || !Host->GetDocument())
+	{
+		return;
+	}
+
+	Rml::Context* Context = Host->GetContext();
 	const int32 Index = Folio::ToRmlMouseButton(Button);
-	if (!Context || Index < 0 || !Pointer.IsSet())
+	if (!Context || Index < 0 || !Pointer.IsSet() || (HeldButtons & (1 << Index)))
 	{
 		return;
 	}
@@ -553,16 +623,28 @@ void UFolioWorldDocument::PressPointer(const FKey Button)
 	HeldButtons |= 1 << Index;
 
 	Host->MarkDirty(TEXT("pointer down"));
+	const auto InputHost = Host;
+	const uint64 Generation = InputHost->GetInputGeneration();
 	Context->ProcessMouseButtonDown(Index, CurrentModifiers());
+	if (Host != InputHost || !InputHost->IsInputActive() || InputHost->GetInputGeneration() != Generation)
+	{
+		return;
+	}
 	Host->GetRawInput().PointerButton(*Context, FVector2f(Pointer.GetValue()), Button, /*bDown*/ true,
 		/*bDoubleClick*/ false, CurrentModifierKeys());
 }
 
 void UFolioWorldDocument::ReleasePointer(const FKey Button)
 {
-	Rml::Context* Context = Host.IsValid() ? Host->GetContext() : nullptr;
+	FOLIO_RML_SCOPE();
+	if (!Host || !Host->IsInputActive() || !Host->GetDocument())
+	{
+		return;
+	}
+
+	Rml::Context* Context = Host->GetContext();
 	const int32 Index = Folio::ToRmlMouseButton(Button);
-	if (!Context || Index < 0)
+	if (!Context || Index < 0 || !(HeldButtons & (1 << Index)))
 	{
 		return;
 	}
@@ -577,13 +659,25 @@ void UFolioWorldDocument::ReleasePointer(const FKey Button)
 	// Sent even with the pointer off the surface, so a press that ends elsewhere still completes rather
 	// than leaving the document believing a button is held.
 	Host->MarkDirty(TEXT("pointer up"));
+	const auto InputHost = Host;
+	const uint64 Generation = InputHost->GetInputGeneration();
 	Context->ProcessMouseButtonUp(Index, CurrentModifiers());
+	if (Host != InputHost || !InputHost->IsInputActive() || InputHost->GetInputGeneration() != Generation)
+	{
+		return;
+	}
 	Host->GetRawInput().PointerButton(*Context, FVector2f(Pointer.Get(FIntPoint::ZeroValue)), Button,
 		/*bDown*/ false, /*bDoubleClick*/ false, CurrentModifierKeys());
 }
 
 void UFolioWorldDocument::ScrollPointer(const float Lines)
 {
+	FOLIO_RML_SCOPE();
+	if (!Host || !Host->IsInputActive() || !Host->GetDocument())
+	{
+		return;
+	}
+
 	if (Rml::Context* Context = Host.IsValid() ? Host->GetContext() : nullptr)
 	{
 		Host->MarkDirty(TEXT("pointer wheel"));
@@ -605,6 +699,11 @@ bool UFolioWorldDocument::IsTakingText() const
 
 void UFolioWorldDocument::FocusDocument()
 {
+	if (!Host || !Host->IsInputActive())
+	{
+		return;
+	}
+
 	bFocusRequested = true;
 
 	// The document itself, so the first direction moves to something rather than nowhere. RmlUi
@@ -623,20 +722,10 @@ void UFolioWorldDocument::FocusDocument()
 void UFolioWorldDocument::ReleaseFocus()
 {
 	bFocusRequested = false;
-
-	Rml::Context* Context = Host.IsValid() ? Host->GetContext() : nullptr;
-	if (!Context)
+	if (Host)
 	{
-		return;
+		Host->CancelInput();
 	}
-
-	if (Rml::Element* Focused = Context->GetFocusElement())
-	{
-		Host->MarkDirty(TEXT("focus released"));
-		Focused->Blur();
-	}
-
-	UpdateKeyboardFocus();
 }
 
 void UFolioWorldDocument::UpdateCursor()
@@ -876,6 +965,11 @@ void UFolioWorldDocument::TickPlayerPointer()
 
 bool UFolioWorldDocument::FocusElement(const FString& ElementId, const bool bShowRing)
 {
+	if (!Host || !Host->IsInputActive())
+	{
+		return false;
+	}
+
 	Rml::ElementDocument* Document = Host.IsValid() ? Host->GetDocument() : nullptr;
 	if (!Document)
 	{
@@ -900,7 +994,7 @@ FString UFolioWorldDocument::GetElementValue(const FString& ElementId) const
 void UFolioWorldDocument::UpdateKeyboardFocus()
 {
 	const UWorld* World = GetWorld();
-	const bool bLive = Host.IsValid() && World && World->IsGameWorld();
+	const bool bLive = Host.IsValid() && Host->IsInputActive() && World && World->IsGameWorld();
 
 	// Two ways in. Focused outright, the document owns directional input; pulled in by a text field, it
 	// owns only what a field needs and the player can still walk away mid-word.
@@ -1119,71 +1213,22 @@ void UFolioWorldDocument::LoadDocument(const FString& InDocumentPath)
 
 bool UFolioWorldDocument::BindViewModel(const FString& ModelName, UObject* Source, const bool bPollEveryFrame)
 {
-	if (ModelName.IsEmpty() || !Source)
-	{
-		return false;
-	}
-
-	// Recorded rather than only applied, so a re-register - which moving the component in the editor
-	// causes - puts the same models back.
-	const int32 Existing = Bindings.IndexOfByPredicate(
-		[&ModelName](const FPendingBinding& Binding) { return Binding.ModelName.Equals(ModelName, ESearchCase::CaseSensitive); });
-
-	FPendingBinding Binding;
-	Binding.ModelName = ModelName;
-	Binding.Source = Source;
-	Binding.bPollEveryFrame = bPollEveryFrame;
-
-	if (Existing != INDEX_NONE)
-	{
-		Bindings[Existing] = Binding;
-	}
-	else
-	{
-		Bindings.Add(Binding);
-	}
-
-	// Strong, so a view model referenced nowhere else is not collected out from under the document.
-	BoundSources.AddUnique(Source);
-
-	if (!Host.IsValid())
-	{
-		return true;
-	}
-
-	const bool bDocumentAlreadyUp = Host->GetDocument() != nullptr;
-	ApplyBindings();
-
-	if (bDocumentAlreadyUp)
-	{
-		// The document resolved its bindings without this model and RmlUi cannot attach one afterwards,
-		// so rebuilding is what makes it visible.
-		UE_LOG(LogFolio, Log,
-			TEXT("BindViewModel('%s') arrived after '%s' had loaded, so the document is being rebuilt. ")
-			TEXT("Bind before the document loads to avoid it."),
-			*ModelName, *DocumentPath);
-
-		Host->ReloadDocument();
-	}
-
-	return true;
+	return Bindings.Bind(Host.Get(), ModelName, Source, bPollEveryFrame);
 }
 
-void UFolioWorldDocument::ApplyBindings()
+bool UFolioWorldDocument::UnbindViewModel(const FString& ModelName)
 {
-	if (!Host.IsValid())
-	{
-		return;
-	}
+	return Bindings.Unbind(Host.Get(), ModelName);
+}
 
-	for (const FPendingBinding& Binding : Bindings)
-	{
-		UObject* Source = Binding.Source.Get();
-		if (Source && !Host->HasObjectModel(Binding.ModelName))
-		{
-			Host->BindObjectModel(Binding.ModelName, Source, Binding.bPollEveryFrame);
-		}
-	}
+void UFolioWorldDocument::UnbindAllViewModels()
+{
+	Bindings.Clear(Host.Get());
+}
+
+void UFolioWorldDocument::SetViewModelsActive(const bool bActive)
+{
+	Bindings.SetActive(Host.Get(), bActive);
 }
 
 void UFolioWorldDocument::MarkDirty()

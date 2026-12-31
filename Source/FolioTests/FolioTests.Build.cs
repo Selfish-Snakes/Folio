@@ -9,8 +9,13 @@ public class FolioTests : ModuleRules
 		{
 			"Core",
 			"CoreUObject",
+			"Engine",
 			"FieldNotification",
 			"Folio",
+			"InputCore",
+			"Slate",
+			"SlateCore",
+			"UMG",
 		});
 	}
 }

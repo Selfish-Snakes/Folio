@@ -2,14 +2,18 @@
 
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITORONLY_DATA
 
+#include "FolioAsyncUpdate.h"
 #include "FolioModule.h"
 #include "FolioObjectModel.h"
 #include "FolioTestViewModel.h"
+#include "FolioThreading.h"
 
+#include "Async/Async.h"
 #include "UObject/StrongObjectPtr.h"
 
 #include <RmlUi/Core/Context.h>
 #include <RmlUi/Core/Core.h>
+#include <RmlUi/Core/Element.h>
 #include <RmlUi/Core/ElementDocument.h>
 
 namespace
@@ -39,6 +43,62 @@ namespace
 		Rml::String Name;
 		Rml::Context* Context = nullptr;
 	};
+
+	struct FModelClick
+	{
+		FFolioObjectModel Model;
+		FScopedContext Scope{"FolioTest.ModelClick"};
+		Rml::Element* Button = nullptr;
+
+		bool Open(UFolioTestViewModel* Source)
+		{
+			if (!Model.Mount(Scope.Context, TEXT("profile"), Source, false))
+			{
+				return false;
+			}
+			Rml::ElementDocument* Document = Scope.Context->LoadDocumentFromMemory(
+				"<rml><body data-model=\"profile\"><button id=\"apply\" data-event-click=\"Score = 7; Confirm()\">Apply</button></body></rml>");
+			if (!Document)
+			{
+				return false;
+			}
+			Document->Show();
+			Scope.Context->Update();
+			Button = Document->GetElementById("apply");
+			return Button != nullptr;
+		}
+
+		// The sentinel follows the real RmlUi event in Folio's queue. The test can retire the
+		// binding before Slate drains it without assuming a worker finishes within one frame.
+		TSharedRef<bool> QueueClick()
+		{
+			const TSharedRef<bool> Drained = MakeShared<bool>(false);
+			Async(EAsyncExecution::Thread, [this, Drained]
+			{
+				FOLIO_RML_SCOPE();
+				Button->Click();
+				Folio::Async::RunOnGameThread([Drained] { *Drained = true; });
+			}).Wait();
+			return Drained;
+		}
+	};
+
+	FFunctionLatentCommand* AfterModelQueue(FAutomationTestBase& Test, TSharedRef<bool> Drained, TFunction<void()> Verify)
+	{
+		const double Deadline = FPlatformTime::Seconds() + 5.0;
+		return new FFunctionLatentCommand([&Test, Drained, Verify = MoveTemp(Verify), Deadline]
+		{
+			if (!*Drained && FPlatformTime::Seconds() < Deadline)
+			{
+				return false;
+			}
+			if (Test.TestTrue(TEXT("Slate drained the deferred event queue"), *Drained))
+			{
+				Verify();
+			}
+			return true;
+		});
+	}
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFolioNotifiedModelTest, "Folio.ViewModel.Notification",
@@ -391,6 +451,105 @@ bool FFolioModelLifetimeTest::RunTest(const FString&)
 	Model->SetScore(11);
 	TestEqual(TEXT("the source is still writable after its model is gone"), Model->Score, 11);
 
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFolioRetiredDeliveryTest, "Folio.ViewModel.RetiredActionsStayCancelledAfterRebinding",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFolioRetiredDeliveryTest::RunTest(const FString&)
+{
+	if (!TestTrue(TEXT("RmlUi is ready"), FFolioModule::Get().IsRmlInitialised()))
+	{
+		return false;
+	}
+
+	TStrongObjectPtr<UFolioTestViewModel> First(NewObject<UFolioTestViewModel>());
+	TStrongObjectPtr<UFolioTestViewModel> Second(NewObject<UFolioTestViewModel>());
+	TSharedPtr<FModelClick> View = MakeShared<FModelClick>();
+	if (!TestTrue(TEXT("initial binding"), View->Open(First.Get())))
+	{
+		return false;
+	}
+	const TSharedRef<bool> Drained = View->QueueClick();
+	TestEqual(TEXT("No property is changed on the worker"), First->Score, 0);
+	TestEqual(TEXT("No command runs on the worker"), First->Confirmations, 0);
+
+	View.Reset();
+	TestEqual(TEXT("Retiring releases every field subscription"), First->ListenerCount(), 0);
+	{
+		FModelClick Replacement;
+		if (!TestTrue(TEXT("replacement binding"), Replacement.Open(Second.Get())))
+		{
+			return false;
+		}
+	}
+	View = MakeShared<FModelClick>();
+	if (!TestTrue(TEXT("rebound to the original object"), View->Open(First.Get())))
+	{
+		return false;
+	}
+
+	AddCommand(AfterModelQueue(*this, Drained, [this, View, First, Second]
+	{
+		TestEqual(TEXT("The old write stays cancelled"), First->Score, 0);
+		TestEqual(TEXT("The old command stays cancelled"), First->Confirmations, 0);
+		TestEqual(TEXT("The replacement receives no write"), Second->Score, 0);
+		TestEqual(TEXT("The replacement receives no command"), Second->Confirmations, 0);
+		View->Button->Click();
+		TestEqual(TEXT("A fresh write is synchronous"), First->Score, 7);
+		TestEqual(TEXT("A fresh command arrives once"), First->Confirmations, 1);
+		TestTrue(TEXT("Synchronous game code sees the active dispatch"), First->bConfirmedDuringDispatch);
+		TestFalse(TEXT("The dispatch ends when the event returns"), FFolioObjectModel::IsDispatching());
+	}));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFolioCoveredDeliveryTest, "Folio.ViewModel.CoverCancelsActionsAndKeepsNotifications",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFolioCoveredDeliveryTest::RunTest(const FString&)
+{
+	if (!TestTrue(TEXT("RmlUi is ready"), FFolioModule::Get().IsRmlInitialised()))
+	{
+		return false;
+	}
+
+	const auto View = MakeShared<FModelClick>();
+	TStrongObjectPtr<UFolioTestViewModel> Source(NewObject<UFolioTestViewModel>());
+	if (!TestTrue(TEXT("binding"), View->Open(Source.Get())))
+	{
+		return false;
+	}
+	TestTrue(TEXT("An identical assignment matches"), View->Model.Matches(Source.Get(), false));
+	TestFalse(TEXT("A different polling request changes identity"), View->Model.Matches(Source.Get(), true));
+	const TSharedRef<bool> BeforeCover = View->QueueClick();
+	View->Model.SetActive(false);
+	View->Button->Click();
+	View->Model.SetActive(false);
+	View->QueueClick();
+	TestEqual(TEXT("A covered command is ignored"), Source->Confirmations, 0);
+	TestEqual(TEXT("A covered write is ignored"), Source->Score, 0);
+	Source->SetScore(3);
+	TestTrue(TEXT("Notifications continue under cover"), View->Model.Tick());
+	View->Model.SetActive(true);
+
+	AddCommand(AfterModelQueue(*this, BeforeCover, [this, View, Source]
+	{
+		TestEqual(TEXT("The old write did not replace the new score"), Source->Score, 3);
+		TestEqual(TEXT("The old command was cancelled"), Source->Confirmations, 0);
+		const TSharedRef<bool> Fresh = View->QueueClick();
+		TestEqual(TEXT("The fresh write waits for the game thread"), Source->Score, 3);
+		TestEqual(TEXT("The fresh command waits for the game thread"), Source->Confirmations, 0);
+		View->Model.SetActive(true);
+		AddCommand(AfterModelQueue(*this, Fresh, [this, View, Source]
+		{
+			TestEqual(TEXT("A new write arrives"), Source->Score, 7);
+			TestTrue(TEXT("The deferred write wakes the document"), View->Model.Tick());
+			TestEqual(TEXT("A new command arrives once"), Source->Confirmations, 1);
+			TestFalse(TEXT("A deferred command runs outside the event stack"), Source->bConfirmedDuringDispatch);
+		}));
+	}));
 	return true;
 }
 

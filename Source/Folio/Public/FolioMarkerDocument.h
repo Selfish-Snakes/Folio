@@ -2,6 +2,7 @@
 
 #include "Components/SceneComponent.h"
 #include "FolioDocumentPath.h"
+#include "FolioViewModelBindings.h"
 #include "FolioUpdateThread.h"
 
 #include "CoreMinimal.h"
@@ -250,14 +251,28 @@ public:
 	/**
 	 * Binds a UObject's properties as a named data model, so the document can read them.
 	 *
-	 * Must be called before the document loads: RmlUi resolves a document's bindings as it loads and
-	 * offers no way to attach a model afterwards. Bind in BeginPlay before setting DocumentPath, or
-	 * call this and then LoadDocument.
+	 * A live document rebuilds when the source or options change. Check HasViewModelError after registration.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Folio")
-	void BindViewModel(
+	bool BindViewModel(
 		UPARAM(meta = (GetOptions = "Folio.FolioDocumentPathLibrary.GetModelOptions")) const FString& ModelName,
 		UObject* Source, bool bPollEveryFrame = true);
+
+	/** Release this assignment. Preview samples cannot take its place. */
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	bool UnbindViewModel(const FString& ModelName);
+
+	/** Release every source on close or before returning this view to a pool. */
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	void UnbindAllViewModels();
+
+	/** Disable input and pending requests during cover without dropping the assigned sources. */
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	void SetViewModelsActive(bool bActive);
+
+	/** Also reports a binding that could not mount when the view was built. */
+	UFUNCTION(BlueprintPure, Category = "Folio")
+	bool HasViewModelError(const FString& ModelName) const { return Bindings.HasError(ModelName); }
 
 	/** Says the document has changed and must be updated and repainted. */
 	UFUNCTION(BlueprintCallable, Category = "Folio")
@@ -326,9 +341,6 @@ public:
 		FActorComponentTickFunction* ThisTickFunction) override;
 
 private:
-	/** Applies every requested binding to the current context. */
-	void ApplyBindings();
-
 	/** Fills Placement and returns whether the marker should draw at all. */
 	bool Project(float& OutOpacity);
 
@@ -336,14 +348,8 @@ private:
 	// captures its deleter where the type is complete, so no consumer of this header has to be.
 	TSharedPtr<FFolioDocumentHost> Host;
 
-	struct FBinding
-	{
-		FString ModelName;
-		TWeakObjectPtr<UObject> Source;
-		bool bPollEveryFrame = true;
-	};
-
-	TArray<FBinding> Bindings;
+	UPROPERTY(Transient)
+	FFolioViewModelBindings Bindings;
 
 	/** Reads the data and asks the worker for the next update of every marker updating there. Worker idle. */
 	static void RequestWorkerUpdates();

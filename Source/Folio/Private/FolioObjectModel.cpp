@@ -4,6 +4,7 @@
 
 #include "FolioAsyncUpdate.h"
 #include "FolioModule.h"
+#include "FolioThreading.h"
 
 #include "INotifyFieldValueChanged.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
@@ -15,6 +16,8 @@
 
 namespace
 {
+	thread_local bool bDispatchingFolioModel = false;
+
 	using FValue = FFolioObjectModel::FValue;
 
 	bool IsContainer(const FProperty& Property)
@@ -684,7 +687,28 @@ FFolioObjectModel::FFolioObjectModel()
 
 FFolioObjectModel::~FFolioObjectModel()
 {
+	SetActive(false);
 	Unsubscribe();
+}
+
+bool FFolioObjectModel::Matches(UObject* InSource, const bool bPollEveryFrame) const
+{
+	return InSource && Source.Get() == InSource && bRequestedPolling == bPollEveryFrame;
+}
+
+void FFolioObjectModel::SetActive(const bool bActive)
+{
+	FOLIO_RML_SCOPE();
+	if (Delivery->bActive != bActive)
+	{
+		++Delivery->Generation;
+		Delivery->bActive = bActive;
+	}
+}
+
+bool FFolioObjectModel::IsDispatching()
+{
+	return bDispatchingFolioModel;
 }
 
 bool FFolioObjectModel::Mount(Rml::Context* Context, const FString& InModelName, UObject* InSource,
@@ -692,7 +716,7 @@ bool FFolioObjectModel::Mount(Rml::Context* Context, const FString& InModelName,
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(FolioObjectModel::Mount);
 
-	if (!Context || !InSource || InModelName.IsEmpty())
+	if (!Context || !::IsValid(InSource) || InModelName.IsEmpty() || Handle)
 	{
 		return false;
 	}
@@ -708,6 +732,7 @@ bool FFolioObjectModel::Mount(Rml::Context* Context, const FString& InModelName,
 
 	Source = InSource;
 	ModelName = InModelName;
+	bRequestedPolling = bPollEveryFrame;
 
 #if WITH_EDITOR
 	FFolioModule::Get().RecordViewModel(InModelName, InSource->GetClass());
@@ -919,14 +944,24 @@ bool FFolioObjectModel::BindCommand(Rml::DataModelConstructor& Constructor, UFun
 	const TWeakObjectPtr<UFunction> Weak(Function);
 
 	if (!Constructor.BindEventCallback(Folio::ToRmlString(Function->GetName()),
-		[this, Weak](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& Arguments)
+		[State = Delivery, Object = Source, Weak](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& Arguments)
 		{
+			if (!State->bActive)
+			{
+				return;
+			}
 			// An event the update raises, such as transitionend, arrives on the worker when documents
 			// update there, and game code only runs on the game thread.
-			Folio::Async::RunOnGameThread([Object = Source, Weak, Arguments]
+			Folio::Async::RunOnGameThread([State, Generation = State->Generation, Object, Weak, Arguments,
+				bSynchronous = IsInGameThread()]
 			{
+				if (!State->CanDeliver(Generation))
+				{
+					return;
+				}
 				if (UFunction* Target = Weak.Get())
 				{
+					TGuardValue<bool> Guard(bDispatchingFolioModel, bSynchronous);
 					Invoke(Object.Get(), Target, Arguments);
 				}
 			});
@@ -1099,6 +1134,32 @@ bool FFolioObjectModel::RefreshAndDirty(FArrayField& Field)
 
 bool FFolioObjectModel::Write(FField& Field, const Rml::Variant& Value)
 {
+	if (!Delivery->bActive)
+	{
+		// Returning false reports an invalid data expression for an intentionally cancelled input.
+		return true;
+	}
+	if (IsInGameThread())
+	{
+		TGuardValue<bool> Guard(bDispatchingFolioModel, true);
+		return ApplyWrite(Field, Value, false);
+	}
+
+	// Fields have stable addresses for exactly one mount. Retirement invalidates State before
+	// freeing any field, and both retirement and delivery take place on the game thread.
+	Folio::Async::RunOnGameThread([State = Delivery, Generation = Delivery->Generation, Pending = &Field, Value]
+	{
+		if (State->CanDeliver(Generation))
+		{
+			Pending->Owner->ApplyWrite(*Pending, Value, true);
+		}
+	});
+	return Field.bWritable;
+}
+
+bool FFolioObjectModel::ApplyWrite(FField& Field, const Rml::Variant& Value, const bool bDeferred)
+{
+	check(IsInGameThread());
 	UObject* Object = Source.Get();
 	if (!Object || !Field.Property)
 	{
@@ -1153,9 +1214,16 @@ bool FFolioObjectModel::Write(FField& Field, const Rml::Variant& Value)
 	}
 	}
 
-	// Read back rather than trusting the value written: a property may clamp, quantise or round, and
-	// the document has to show what the object actually holds.
-	Refresh(Field);
+	// The worker may already have consumed RmlUi's dirty flag. Let Tick detect the changed value
+	// and wake the host, even for an object with neither polling nor notifications.
+	if (bDeferred)
+	{
+		Field.bPending = true;
+	}
+	else
+	{
+		Refresh(Field);
+	}
 
 	// Announced, so anything else bound to the same field updates. A settings screen showing the same
 	// value twice - a slider and a number beside it - is the ordinary case, and without this only the
@@ -1175,8 +1243,6 @@ void FFolioObjectModel::Unsubscribe()
 {
 	if (INotifyFieldValueChanged* Notifier = Cast<INotifyFieldValueChanged>(Source.Get()))
 	{
-		const UE::FieldNotification::IClassDescriptor& Descriptor = Notifier->GetFieldNotificationDescriptor();
-
 		for (TUniquePtr<FField>& Field : Fields)
 		{
 			if (Field->Notification.IsValid() && Field->FieldId.IsValid())

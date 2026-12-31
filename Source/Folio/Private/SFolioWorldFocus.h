@@ -97,7 +97,8 @@ private:
 	 * release would leave Enhanced Input holding an action nothing will ever complete. The player's pawn
 	 * runs off with the key already let go and no way to stop it.
 	 */
-	TSet<FKey> Claimed;
+	// Store the translation at press time. Confirm/back bindings may change before release.
+	TMap<FKey, Rml::Input::KeyIdentifier> Claimed;
 
 	/** Keys whose press a raw element took, so their release goes to it too. */
 	TSet<FKey> RawKeys;

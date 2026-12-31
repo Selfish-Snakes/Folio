@@ -15,7 +15,9 @@
 #include "FolioRmlUi.h"
 #include "FolioThreading.h"
 
+#include "Async/Async.h"
 #include "Misc/FileHelper.h"
+#include "Misc/ScopeExit.h"
 
 #include <RmlUi/Core/ComputedValues.h>
 #include <RmlUi/Core/Context.h>
@@ -71,6 +73,7 @@ bool FFolioDocumentHost::Create(const TCHAR* Label, const FIntPoint InSize)
 		return false;
 	}
 
+	bInputSuspended = !bInputEnabled;
 	Size = FIntPoint(FMath::Max(1, InSize.X), FMath::Max(1, InSize.Y));
 
 	static int32 ContextCounter = 0;
@@ -222,6 +225,12 @@ void FFolioDocumentHost::Destroy()
 		return;
 	}
 
+	PendingChanges.Reset();
+	bLoadPending = false;
+	bHidingDocument = false;
+	bDocumentHidden = false;
+	SuppressedModels.Reset();
+
 	// A host can outlive the module. Once Rml::Shutdown has run, every context is already destroyed
 	// and its name is no longer in RmlUi's map, so looking one up walks freed memory - which surfaces
 	// as a crash inside robin_hood's hash table on editor close.
@@ -233,12 +242,18 @@ void FFolioDocumentHost::Destroy()
 		Machines.Detach();
 
 		InputModel.Release();
+		LiveHosts.RemoveSingle(this);
 		ObjectModels.Empty();
+		DataModels.Empty();
 		Context = nullptr;
 		Document = nullptr;
 		return;
 	}
 
+	for (const auto& Model : ObjectModels)
+	{
+		Model->SetActive(false);
+	}
 	if (Document && OnDocumentClosing)
 	{
 		OnDocumentClosing();
@@ -250,12 +265,12 @@ void FFolioDocumentHost::Destroy()
 	// Closing a document is deferred until the next Update, so the context has to outlive the close.
 	// Removing the context destroys everything in it outright, which is what we want.
 	InputModel.Release();
-	ObjectModels.Empty();
 	Document = nullptr;
 	// Order preserved rather than swapped away: the review cursor reads the newest document first,
 	// which is what puts a modal ahead of the screen behind it.
 	LiveHosts.RemoveSingle(this);
 	Rml::RemoveContext(Context->GetName());
+	ObjectModels.Empty();
 	Context = nullptr;
 	DataModels.Empty();
 }
@@ -283,6 +298,44 @@ void FFolioDocumentHost::SetReferencer(const UObject* InReferencer)
 	Referencer = InReferencer;
 }
 
+TOptional<FVector2D> FFolioDocumentHost::GetElementSize(const FString& ElementId) const
+{
+	FOLIO_RML_SCOPE();
+	if (Document && IsLaidOut())
+	{
+		if (Rml::Element* Element = Document->GetElementById(Folio::ToRmlString(ElementId)))
+		{
+			return FVector2D(Element->GetOffsetWidth(), Element->GetOffsetHeight());
+		}
+	}
+	return {};
+}
+
+void FFolioDocumentHost::CloseDocument()
+{
+	if (Document)
+	{
+		// Before the close, not after: whatever is listening on this document has to be told while its
+		// elements still exist.
+		if (OnDocumentClosing)
+		{
+			OnDocumentClosing();
+		}
+
+		Behaviours.Detach();
+		Machines.Detach();
+		// Unloaded rather than closed: a replaced document goes at once, without playing its exit-animations.
+		InputModel.SetDocument(nullptr);
+		Context->UnloadDocument(Document);
+		// Unloading is deferred to the next update; without this the old document is still alive when the
+		// new one loads and both would render.
+		Context->Update();
+		Document = nullptr;
+		SizedDocument = nullptr;
+		bLaidOut = false;
+	}
+}
+
 void FFolioDocumentHost::LoadDocument(const FString& RelativePath)
 {
 	FOLIO_RML_SCOPE();
@@ -301,25 +354,28 @@ void FFolioDocumentHost::LoadDocument(const FString& RelativePath)
 		return;
 	}
 
-	if (Document)
+	if (FFolioObjectModel::IsDispatching())
 	{
-		// Before the close, not after: whatever is listening on this document has to be told while its
-		// elements still exist.
-		if (OnDocumentClosing)
-		{
-			OnDocumentClosing();
-		}
-
-		Behaviours.Detach();
-		Machines.Detach();
-		// Unloaded rather than closed: a replaced document goes at once, without playing its exit-animations.
-		Context->UnloadDocument(Document);
-		// Unloading is deferred to the next update; without this the old document is still alive when the
-		// new one loads and both would render.
-		Context->Update();
-		Document = nullptr;
+		DocumentPath = RelativePath;
+		bLoadPending = true;
+		SuspendInput();
+		MarkDirty(TEXT("document pending"));
+		return;
 	}
 
+	const bool bReplacing = Document && IsInputActive();
+	if (bReplacing)
+	{
+		SuspendInput();
+	}
+	ON_SCOPE_EXIT
+	{
+		if (bReplacing)
+		{
+			ResumeInput();
+		}
+	};
+	CloseDocument();
 	DocumentPath = RelativePath;
 	if (RelativePath.IsEmpty())
 	{
@@ -340,13 +396,16 @@ void FFolioDocumentHost::LoadDocument(const FString& RelativePath)
 		}
 	}
 
-	MountDataModel(RelativePath);
-
 	// Checked before the load rather than after it, so "the file is not there" is told apart from "the
 	// file is there and did not parse". Both render nothing, and guessing which is the whole problem.
 	if (!UFolioDocumentPathLibrary::DocumentExists(RelativePath))
 	{
 		UFolioDocumentPathLibrary::ReportMissingDocument(RelativePath, TEXT("Folio"), Referencer.Get());
+		return;
+	}
+
+	if (!PrepareDataModels(RelativePath))
+	{
 		return;
 	}
 
@@ -363,7 +422,10 @@ void FFolioDocumentHost::LoadDocument(const FString& RelativePath)
 	// recognise a bound element and leave it alone.
 	Folio::Loc::ApplyToDocument(Document, RelativePath);
 
-	Document->Show();
+	if (!bDocumentHidden)
+	{
+		Document->Show();
+	}
 	InputModel.SetDocument(Document);
 	Behaviours.Attach(Document);
 	Machines.Attach(Document);
@@ -383,6 +445,12 @@ void FFolioDocumentHost::ReloadDocument()
 
 	if (!Context || DocumentPath.IsEmpty())
 	{
+		return;
+	}
+
+	if (FFolioObjectModel::IsDispatching())
+	{
+		LoadDocument(DocumentPath);
 		return;
 	}
 
@@ -433,12 +501,11 @@ void FFolioDocumentHost::HideDocument()
 
 	FOLIO_RML_SCOPE();
 
-	if (!Document)
+	bDocumentHidden = true;
+	if (Document)
 	{
-		return;
+		Document->Hide();
 	}
-
-	Document->Hide();
 	bHidingDocument = true;
 	MarkDirty(TEXT("document hidden"));
 }
@@ -449,12 +516,13 @@ void FFolioDocumentHost::ShowDocument()
 
 	FOLIO_RML_SCOPE();
 
+	bHidingDocument = false;
+	bDocumentHidden = false;
 	if (!Document)
 	{
 		return;
 	}
 
-	bHidingDocument = false;
 	Document->Show(Rml::ModalFlag::None, Rml::FocusFlag::None);
 	MarkDirty(TEXT("document shown"));
 }
@@ -477,63 +545,292 @@ void FFolioDocumentHost::ReloadStyleSheets()
 	MarkDirty(TEXT("stylesheets reloaded"));
 }
 
+void FFolioDocumentHost::SuspendInput()
+{
+	if (bInputSuspended)
+	{
+		return;
+	}
+
+	bInputSuspended = true;
+	++InputGeneration;
+	for (const auto& Model : ObjectModels)
+	{
+		Model->SetActive(false);
+	}
+	RawInput.CancelPointer();
+	if (OnInputCancelled)
+	{
+		OnInputCancelled();
+	}
+}
+
+void FFolioDocumentHost::ResumeInput()
+{
+	if (!bInputEnabled || bLoadPending || !PendingChanges.IsEmpty())
+	{
+		return;
+	}
+	bInputSuspended = false;
+	for (const auto& Model : ObjectModels)
+	{
+		Model->SetActive(true);
+	}
+	if (OnInputResumed)
+	{
+		OnInputResumed();
+	}
+}
+
+void FFolioDocumentHost::CancelInput()
+{
+	FOLIO_RML_SCOPE();
+	if (IsInputActive())
+	{
+		SuspendInput();
+		ResumeInput();
+	}
+}
+
+void FFolioDocumentHost::SetInputActive(const bool bActive)
+{
+	FOLIO_RML_SCOPE();
+	if (bInputEnabled == bActive)
+	{
+		return;
+	}
+
+	bInputEnabled = bActive;
+	if (bActive)
+	{
+		ResumeInput();
+	}
+	else
+	{
+		SuspendInput();
+	}
+}
+
 bool FFolioDocumentHost::HasObjectModel(const FString& ModelName) const
 {
-	return ObjectModels.ContainsByPredicate(
-		[&ModelName](const TUniquePtr<FFolioObjectModel>& Model)
-		{
-			return Model.IsValid() && Model->GetModelName() == ModelName;
-		});
+	return ObjectModels.ContainsByPredicate([&](const auto& Model)
+	{
+		return Model->GetModelName().Equals(ModelName, ESearchCase::CaseSensitive);
+	});
 }
 
 bool FFolioDocumentHost::BindObjectModel(const FString& ModelName, UObject* Source,
 	const bool bPollEveryFrame)
 {
 	FOLIO_RML_SCOPE();
-
-	if (!Context)
+	if (!Context || ModelName.IsEmpty() || ModelName == UTF8_TO_TCHAR(Folio::InputModel::Name()))
 	{
 		return false;
 	}
 
-	// A mock only stands in until the game binds the name. Its document needs a reload to see the swap.
-	if (DataModels.Remove(ModelName) > 0)
+	const auto Collides = [&](const FString& Name)
 	{
-		Context->RemoveDataModel(Folio::ToRmlString(ModelName));
+		return Name.Equals(ModelName, ESearchCase::IgnoreCase) && !Name.Equals(ModelName, ESearchCase::CaseSensitive);
+	};
+	for (const auto& Model : ObjectModels)
+	{
+		if (Collides(Model->GetModelName()))
+		{
+			return false;
+		}
+		if (PendingChanges.IsEmpty() && Model->GetModelName().Equals(ModelName, ESearchCase::CaseSensitive)
+			&& ::IsValid(Source) && Model->Matches(Source, bPollEveryFrame))
+		{
+			return true;
+		}
+	}
+	for (const FString& Name : SuppressedModels)
+	{
+		if (Collides(Name))
+		{
+			return false;
+		}
+	}
+	for (const auto& Mock : DataModels)
+	{
+		if (Collides(Mock.Key))
+		{
+			return false;
+		}
 	}
 
-	TUniquePtr<FFolioObjectModel> Model = MakeUnique<FFolioObjectModel>();
-	if (!Model->Mount(Context, ModelName, Source, bPollEveryFrame))
+	const bool bValid = ::IsValid(Source);
+	if (!bValid && PendingChanges.IsEmpty() && SuppressedModels.Contains(ModelName))
 	{
 		return false;
 	}
-
-	ObjectModels.Add(MoveTemp(Model));
-	MarkDirty(TEXT("model bound"));
-	return true;
+	const FModelChange Change{ .Name = ModelName, .Source = bValid ? Source : nullptr, .bPollEveryFrame = bPollEveryFrame };
+	if (FModelChange* Pending = PendingChanges.FindByPredicate([&](const auto& Item) { return Item.Name == ModelName; }))
+	{
+		if (Collides(Pending->Name))
+		{
+			return false;
+		}
+		*Pending = Change;
+	}
+	else
+	{
+		PendingChanges.Add(Change);
+	}
+	return ApplyModelChanges() && bValid;
 }
 
-void FFolioDocumentHost::MountDataModel(const FString& RelativePath)
+void FFolioDocumentHost::UnbindObjectModel(const FString& ModelName)
 {
-	// Mock data is a design-time stand-in and has no business in a retail build. Left in, a screen whose
-	// model the game forgot to bind would silently render invented values instead of failing visibly,
-	// and the mock would occupy the name the real view model wanted.
-#if !UE_BUILD_SHIPPING
-	if (!Folio::MockDataEnabled())
+	BindObjectModel(ModelName, nullptr, false);
+}
+
+void FFolioDocumentHost::UnbindAllObjectModels()
+{
+	FOLIO_RML_SCOPE();
+	for (FModelChange& Pending : PendingChanges)
 	{
-		return;
+		Pending.Source.Reset();
+	}
+	for (const auto& Model : ObjectModels)
+	{
+		const FString& Name = Model->GetModelName();
+		if (!PendingChanges.ContainsByPredicate([&](const auto& Item) { return Item.Name == Name; }))
+		{
+			PendingChanges.Add({ .Name = Name, .Source = nullptr, .bPollEveryFrame = false });
+		}
+	}
+	if (!PendingChanges.IsEmpty())
+	{
+		ApplyModelChanges();
+	}
+}
+
+bool FFolioDocumentHost::ApplyModelChanges()
+{
+	// An action may replace or clear its own model. Retire the entire gesture immediately,
+	// then wait until RmlUi has unwound its event stack before freeing any of its elements.
+	SuspendInput();
+	if (FFolioObjectModel::IsDispatching())
+	{
+		MarkDirty(TEXT("binding pending"));
+		return true;
 	}
 
-	const FString& ContentRoot = FFolioModule::Get().GetContentRoot();
+	CloseDocument();
+	bool bMounted = true;
+	for (const FModelChange& Change : PendingChanges)
+	{
+		const FString& Name = Change.Name;
+		const int32 Index = ObjectModels.IndexOfByPredicate([&](const auto& Model)
+		{
+			return Model->GetModelName().Equals(Name, ESearchCase::CaseSensitive);
+		});
+		if (Index != INDEX_NONE || DataModels.Contains(Name))
+		{
+			Context->RemoveDataModel(Folio::ToRmlString(Name));
+			if (Index != INDEX_NONE)
+			{
+				ObjectModels.RemoveAtSwap(Index);
+			}
+			DataModels.Remove(Name);
+		}
+
+		if (UObject* Source = Change.Source.Get())
+		{
+			auto Model = MakeUnique<FFolioObjectModel>();
+			if (Model->Mount(Context, Name, Source, Change.bPollEveryFrame))
+			{
+				Model->SetActive(false);
+				ObjectModels.Add(MoveTemp(Model));
+				SuppressedModels.Remove(Name);
+				continue;
+			}
+		}
+		SuppressedModels.Add(Name);
+		if (!Change.Source.IsExplicitlyNull())
+		{
+			bMounted = false;
+			if (OnModelFailed)
+			{
+				OnModelFailed(Name);
+			}
+		}
+	}
+	PendingChanges.Reset();
+	bLoadPending = false;
+
+	if (!DocumentPath.IsEmpty())
+	{
+		LoadDocument(DocumentPath);
+		if (Document)
+		{
+			// Seed layout and hit targets before accepting the next pointer event.
+			Context->Update();
+		}
+	}
+	MarkDirty(TEXT("bindings changed"));
+	ResumeInput();
+	return bMounted;
+}
+
+void FFolioDocumentHost::Retire(TFunction<void()> Release)
+{
+	SetInputActive(false);
+	OnModelFailed = nullptr;
+	if (FFolioObjectModel::IsDispatching())
+	{
+		AsyncTask(ENamedThreads::GameThread, MoveTemp(Release));
+	}
+	else
+	{
+		Release();
+	}
+}
+
+bool FFolioDocumentHost::PrepareDataModels(const FString& RelativePath)
+{
+	// A real name wins even in a preview. Reject case-only mismatches before a sample
+	// can shadow the real object on a case-insensitive file system.
+	const bool bPreview = Folio::MockDataEnabled();
+	if (!bPreview && SuppressedModels.IsEmpty() && ObjectModels.IsEmpty())
+	{
+		return true;
+	}
 
 	FString Markup;
-	if (!FFileHelper::LoadFileToString(Markup, *(ContentRoot / RelativePath)))
+	if (!FFileHelper::LoadFileToString(Markup, *UFolioDocumentPathLibrary::ResolveDocumentPath(RelativePath)))
 	{
-		return;
+		return SuppressedModels.IsEmpty();
+	}
+
+	const TArray<FString> Names = FFolioDataModel::DiscoverModelNames(Markup);
+	for (const FString& Name : Names)
+	{
+		if (SuppressedModels.Contains(Name))
+		{
+			return false;
+		}
+		for (const auto& Model : ObjectModels)
+		{
+			const FString& Bound = Model->GetModelName();
+			if (Bound.Equals(Name, ESearchCase::IgnoreCase) && !Bound.Equals(Name, ESearchCase::CaseSensitive))
+			{
+				UE_LOG(LogFolio, Warning, TEXT("'%s' declares '%s' but the model is bound as '%s'"),
+					*RelativePath, *Name, *Bound);
+				return false;
+			}
+		}
+	}
+
+#if !UE_BUILD_SHIPPING
+	if (!bPreview)
+	{
+		return true;
 	}
 
 	const TArray<FString> EventNames = FFolioDataModel::DiscoverEventNames(Markup);
-	for (const FString& ModelName : FFolioDataModel::DiscoverModelNames(Markup))
+	for (const FString& ModelName : Names)
 	{
 		// The reserved model is mounted with the context and is not a game model, so it has no mock file
 		// and nothing is missing when there isn't one.
@@ -578,6 +875,7 @@ void FFolioDocumentHost::MountDataModel(const FString& RelativePath)
 		}
 	}
 #endif
+	return true;
 }
 
 bool FFolioDocumentHost::IsTakingText() const
@@ -672,6 +970,11 @@ bool FFolioDocumentHost::TakeRequestedUpdate()
 void FFolioDocumentHost::TickDataModels()
 {
 	FOLIO_RML_SCOPE();
+
+	if ((bLoadPending || !PendingChanges.IsEmpty()) && IsInGameThread())
+	{
+		ApplyModelChanges();
+	}
 
 	// Always, even when the rest of the frame is skipped: polling is how a source without change
 	// notification is noticed at all, so skipping it would freeze exactly the bindings that have no
@@ -787,15 +1090,6 @@ bool FFolioDocumentHost::Update(const float DeltaSeconds, const float DpRatio, c
 	Machines.Tick();
 	Behaviours.UpdateScrollState();
 
-	if (bHidingDocument && (!Document || !Document->IsVisible()))
-	{
-		bHidingDocument = false;
-		if (OnDocumentHidden)
-		{
-			OnDocumentHidden();
-		}
-	}
-
 	if (bSizeToContent && Document)
 	{
 		const Rml::Vector2f Extent = Document->GetAbsoluteOffset(Rml::BoxArea::Margin)
@@ -817,6 +1111,15 @@ bool FFolioDocumentHost::Update(const float DeltaSeconds, const float DpRatio, c
 			FMath::IsFinite(NextUpdateIn)
 				? *FString::Printf(TEXT("%.3fs"), NextUpdateIn)
 				: TEXT("never, until input"));
+	}
+
+	if (bHidingDocument && (!Document || !Document->IsVisible()))
+	{
+		bHidingDocument = false;
+		if (OnDocumentHidden)
+		{
+			OnDocumentHidden();
+		}
 	}
 
 	return true;

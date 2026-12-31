@@ -39,6 +39,13 @@ public:
 	/** Writes without announcing, so a test can tell notification apart from polling. */
 	void SetScoreSilently(const int32 NewScore) { Score = NewScore; }
 
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	void Confirm();
+
+	int32 Confirmations = 0;
+	bool bConfirmedDuringDispatch = false;
+	int32 ListenerCount() const { return Notifications.GetView().Num(); }
+
 	UE_FIELD_NOTIFICATION_DECLARE_CLASS_DESCRIPTOR_BASE_BEGIN()
 		UE_FIELD_NOTIFICATION_DECLARE_ENUM_FIELD_BEGIN(Score)
 		UE_FIELD_NOTIFICATION_DECLARE_ENUM_FIELD(PlayerName)

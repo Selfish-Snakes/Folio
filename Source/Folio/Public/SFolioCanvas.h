@@ -1,7 +1,6 @@
 #pragma once
 
 #include "FolioDocumentHost.h"
-#include "FolioScale.h"
 #include "FolioNavigation.h"
 #include "FolioUiSounds.h"
 #include "FolioUpdateThread.h"
@@ -174,7 +173,7 @@ public:
 	/** The document as a screen reader would read it, indented. What folio.Accessibility.Dump prints. */
 	void DescribeAccessibility(TArray<FString>& Out) const;
 
-	virtual bool SupportsKeyboardFocus() const override { return bInteractive; }
+	virtual bool SupportsKeyboardFocus() const override { return IsInteractive(); }
 
 	//
 	// Input. Forwarded straight into the RmlUi context: Slate's own focus and navigation
@@ -194,6 +193,7 @@ public:
 	virtual FReply OnMouseButtonUp(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent) override;
 	virtual FReply OnMouseWheel(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent) override;
 	virtual void OnMouseLeave(const FPointerEvent& MouseEvent) override;
+	virtual void OnMouseCaptureLost(const FCaptureLostEvent& CaptureLostEvent) override;
 
 	virtual FReply OnKeyDown(const FGeometry& MyGeometry, const FKeyEvent& KeyEvent) override;
 	virtual FReply OnKeyUp(const FGeometry& MyGeometry, const FKeyEvent& KeyEvent) override;
@@ -307,7 +307,7 @@ public:
 	 * the canvas rather than a fight over it.
 	 */
 	void SetKeepFocus(bool bInKeepFocus) { bKeepFocus = bInKeepFocus; }
-	bool WantsFocus() const { return bInteractive && bKeepFocus; }
+	bool WantsFocus() const { return IsInteractive() && bKeepFocus && GetVisibility().IsVisible(); }
 
 	/**
 	 * Whether the document takes input at all.
@@ -327,8 +327,10 @@ public:
 	 */
 	void SetInteractive(bool bInInteractive);
 
-	/** Whether the canvas takes input right now, after the document, the CVar and the debugger. */
-	bool IsInteractive() const { return bInteractive; }
+	/** Suspend a covered document without discarding its sources or changing its interaction policy. */
+	void SetInputActive(bool bActive);
+
+	bool IsInteractive() const { return bInteractive && Host.IsInputActive() && Host.GetDocument(); }
 
 	/** Whether the loaded document left input on. True with no document or no declaration. */
 	bool IsDocumentInteractive() const { return bDocumentInteractive; }
@@ -440,8 +442,15 @@ private:
 	bool bDebuggerHold = false;
 	bool bPassThroughEmptySpace = false;
 
-	/** Buttons whose press went to the game, so their release goes there too. */
-	TSet<FKey> PassedPresses;
+	void CancelGestures();
+
+	struct FPointerPress
+	{
+		uint32 User;
+		uint32 Pointer;
+		bool bPassedThrough = false;
+	};
+	TMap<FKey, FPointerPress> PointerPresses;
 
 	/** Screen space to the context's own pixel space. */
 	FVector2f ToContextSpace(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent) const;
@@ -553,10 +562,12 @@ private:
 	/** Set while a double click is delivered as a press, so a raw element can tell the two apart. */
 	bool bDoubleClicking = false;
 
-	/** Keys whose press a raw element took, so their release goes to it too. */
-	TSet<FKey> RawKeys;
-
-	/** Pad buttons sent as a held navigation key, and the key their release sends. */
-	TMap<FKey, Rml::Input::KeyIdentifier> HeldNavigation;
+	struct FKeyPress
+	{
+		uint32 User;
+		Rml::Input::KeyIdentifier Held = Rml::Input::KI_UNKNOWN;
+		bool bRaw = false;
+	};
+	TMap<FKey, FKeyPress> KeyPresses;
 	int32 LastMouseModifiers = 0;
 };

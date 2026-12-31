@@ -45,6 +45,14 @@ public:
 	/** Creates the model and binds every property the source exposes. */
 	bool Mount(Rml::Context* Context, const FString& ModelName, UObject* Source, bool bPollEveryFrame);
 
+	bool Matches(UObject* InSource, bool bPollEveryFrame) const;
+
+	/** Cover cancels outstanding interactions without interrupting field notifications. */
+	void SetActive(bool bActive);
+
+	/** While game code runs inside an RmlUi event, its host must defer replacing the document. */
+	static bool IsDispatching();
+
 	/**
 	 * Re-reads polled fields. Does nothing for a source that reports its own changes.
 	 *
@@ -201,9 +209,20 @@ private:
 	 * spring back on the next refresh, which is worse than not supporting it.
 	 */
 	bool Write(FField& Field, const Rml::Variant& Value);
+	bool ApplyWrite(FField& Field, const Rml::Variant& Value, bool bDeferred);
 
 	void Unsubscribe();
 
+	// Callbacks can outlive the model. Only this cancellation state survives with them.
+	struct FDeliveryState
+	{
+		uint64 Generation = 0;
+		bool bActive = true;
+
+		bool CanDeliver(uint64 Expected) const { return bActive && Generation == Expected; }
+	};
+
+	TSharedRef<FDeliveryState, ESPMode::ThreadSafe> Delivery = MakeShared<FDeliveryState, ESPMode::ThreadSafe>();
 	TWeakObjectPtr<UObject> Source;
 	FString ModelName;
 	Rml::DataModelHandle Handle;
@@ -216,5 +235,6 @@ private:
 	TUniquePtr<FDefinitions> Definitions;
 
 	int32 Commands = 0;
+	bool bRequestedPolling = false;
 	bool bPolling = false;
 };

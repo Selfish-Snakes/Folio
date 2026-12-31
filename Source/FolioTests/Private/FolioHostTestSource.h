@@ -7,15 +7,45 @@
 
 #include "FolioHostTestSource.generated.h"
 
-/** Plain UObject so a host can be tested without the ModelViewViewModel plugin. */
 UCLASS(NotBlueprintable, Hidden)
-class UFolioHostTestSource : public UObject, public INotifyFieldValueChanged
+class UFolioPolledTestSource : public UObject
 {
 	GENERATED_BODY()
 
 public:
 	UPROPERTY(BlueprintReadOnly, Category = "Folio")
 	int32 Score = 0;
+
+	int32 Clicks = 0;
+	int32 Drags = 0;
+	FSimpleDelegate OnAction;
+
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	void RequestAction()
+	{
+		++Clicks;
+		OnAction.ExecuteIfBound();
+	}
+
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	void RequestDrag() { ++Drags; }
+};
+
+/** Notifying UObject so a host can be tested without the ModelViewViewModel plugin. */
+UCLASS(NotBlueprintable, Hidden)
+class UFolioHostTestSource : public UFolioPolledTestSource, public INotifyFieldValueChanged
+{
+	GENERATED_BODY()
+
+public:
+	int32 TotalSubscriptions = 0;
+	int32 ListenerCount() const { return Notifications.GetView().Num(); }
+
+	void SetScore(const int32 Value)
+	{
+		Score = Value;
+		BroadcastFieldValueChanged(FFieldNotificationClassDescriptor::Score);
+	}
 
 	UE_FIELD_NOTIFICATION_DECLARE_CLASS_DESCRIPTOR_BASE_BEGIN()
 		UE_FIELD_NOTIFICATION_DECLARE_ENUM_FIELD_BEGIN(Score)
@@ -26,6 +56,7 @@ public:
 	virtual FDelegateHandle AddFieldValueChangedDelegate(const UE::FieldNotification::FFieldId Field,
 		FFieldValueChangedDelegate Delegate) override
 	{
+		++TotalSubscriptions;
 		return Notifications.Add(this, Field, MoveTemp(Delegate));
 	}
 

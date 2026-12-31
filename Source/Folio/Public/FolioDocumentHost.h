@@ -49,6 +49,8 @@ public:
 
 	Rml::Context* GetContext() const { return Context; }
 	Rml::ElementDocument* GetDocument() const { return Document; }
+	/** Border box in document pixels, absent before layout or if the element is missing. */
+	TOptional<FVector2D> GetElementSize(const FString& ElementId) const;
 
 	/** Where the document came from, which is also what its gather namespace derives from. */
 	const FString& GetDocumentPath() const { return DocumentPath; }
@@ -88,6 +90,19 @@ public:
 
 	bool BindObjectModel(const FString& ModelName, UObject* Source, bool bPollEveryFrame);
 	bool HasObjectModel(const FString& ModelName) const;
+	void UnbindObjectModel(const FString& ModelName);
+	void UnbindAllObjectModels();
+	/** Keep the view alive until a command that closes its own document has returned. */
+	void Retire(TFunction<void()> Release);
+	TFunction<void(const FString&)> OnModelFailed;
+
+	/** Cancel outstanding gestures and deferred deliveries even if the same source returns. */
+	void CancelInput();
+	void SetInputActive(bool bActive);
+	bool IsInputActive() const { return bInputEnabled && !bInputSuspended; }
+	uint64 GetInputGeneration() const { return InputGeneration; }
+	TFunction<void()> OnInputCancelled;
+	TFunction<void()> OnInputResumed;
 
 	/**
 	 * Turns a theme on or off across every context, and remembers it for contexts made later.
@@ -222,8 +237,27 @@ public:
 	Folio::FRawInputRouter& GetRawInput() { return RawInput; }
 
 private:
+	struct FModelChange
+	{
+		FString Name;
+		TWeakObjectPtr<UObject> Source;
+		bool bPollEveryFrame;
+	};
+
+	void SuspendInput();
+	void ResumeInput();
+	bool ApplyModelChanges();
+	void CloseDocument();
+
+	bool bInputEnabled = true;
+	bool bInputSuspended = false;
+	bool bLoadPending = false;
+	uint64 InputGeneration = 0;
+	TArray<FModelChange> PendingChanges;
+	TSet<FString> SuppressedModels;
+
 	/** Mounts UI/mock/<model>.json for each model the document declares, so bindings resolve. */
-	void MountDataModel(const FString& RelativePath);
+	bool PrepareDataModels(const FString& RelativePath);
 
 	/** Writes the accessibility text scale onto the document root, where every `rem` resolves against it. */
 	void ApplyTextScale(float DpRatio);
@@ -244,6 +278,7 @@ private:
 	FFolioBehaviours Behaviours;
 
 	bool bHidingDocument = false;
+	bool bDocumentHidden = false;
 
 	/** The document's state machines, stepped after each context update. */
 	FFolioMachines Machines;

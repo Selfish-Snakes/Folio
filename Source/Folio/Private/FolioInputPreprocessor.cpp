@@ -27,7 +27,7 @@ namespace
 	 * show. Taking it back here, when input actually arrives, settles in one event rather than
 	 * fighting the router every frame.
 	 */
-	SFolioCanvas* CanvasForEvent(FSlateApplication& SlateApp, const FInputEvent& Event,
+	TSharedPtr<SFolioCanvas> CanvasForEvent(FSlateApplication& SlateApp, const FInputEvent& Event,
 		const bool bMayReclaim = true)
 	{
 		const TArray<SFolioCanvas*>& Live = SFolioCanvas::GetLiveCanvases();
@@ -44,12 +44,12 @@ namespace
 			SFolioCanvas* const* Found = Live.FindByPredicate(
 				[&Focused](const SFolioCanvas* Canvas)
 				{
-					return Canvas == Focused.Get() && Canvas->IsInteractive();
+					return Canvas == Focused.Get() && Canvas->IsInteractive() && Canvas->GetVisibility().IsVisible();
 				});
 
 			if (Found)
 			{
-				return *Found;
+				return StaticCastSharedPtr<SFolioCanvas>(Focused);
 			}
 		}
 
@@ -62,7 +62,15 @@ namespace
 			return nullptr;
 		}
 
-		SlateApp.SetUserFocus(Event.GetUserIndex(), (*Claiming)->AsShared(), EFocusCause::SetDirectly);
+		// Focus callbacks may change the live array or replace the document before SetUserFocus returns.
+		const TSharedRef<SFolioCanvas> Canvas = StaticCastSharedRef<SFolioCanvas>((*Claiming)->AsShared());
+		const uint64 Generation = Canvas->GetHost().GetInputGeneration();
+		SlateApp.SetUserFocus(Event.GetUserIndex(), Canvas, EFocusCause::SetDirectly);
+		if (!Canvas->WantsFocus() || Canvas->GetHost().GetInputGeneration() != Generation
+			|| SlateApp.GetUserFocusedWidget(Event.GetUserIndex()).Get() != &Canvas.Get())
+		{
+			return nullptr;
+		}
 
 		if (CVarInputTrace.GetValueOnAnyThread() != 0)
 		{
@@ -71,7 +79,7 @@ namespace
 				Event.GetUserIndex());
 		}
 
-		return *Claiming;
+		return Canvas;
 	}
 
 	/**
@@ -211,16 +219,16 @@ bool FFolioInputPreprocessor::HandleKeyDownEvent(FSlateApplication& SlateApp, co
 	// Called for every device, because reclaiming focus is what keyboard input needs too. Slate
 	// reads the focus path after the pre-processors run, so a keyboard event refocused here is
 	// routed to the document by Slate itself and does not need consuming.
-	SFolioCanvas* Canvas = CanvasForEvent(SlateApp, InKeyEvent);
+	const auto Canvas = CanvasForEvent(SlateApp, InKeyEvent, !InKeyEvent.IsRepeat());
 
 	if (!InKeyEvent.GetKey().IsGamepadKey())
 	{
-		Trace(TEXT("key down"), InKeyEvent, InKeyEvent.GetKey(), Canvas, false);
+		Trace(TEXT("key down"), InKeyEvent, InKeyEvent.GetKey(), Canvas.Get(), false);
 		return false;
 	}
 
 	const bool bConsumed = Canvas && Canvas->RouteGamepadKeyDown(InKeyEvent);
-	Trace(TEXT("key down"), InKeyEvent, InKeyEvent.GetKey(), Canvas, bConsumed);
+	Trace(TEXT("key down"), InKeyEvent, InKeyEvent.GetKey(), Canvas.Get(), bConsumed);
 
 	// Only what the document claimed. Navigation, confirm and back are claimed whether RmlUi could
 	// act on them or not, so none of those reach the pawn behind the menu. Anything else - start,
@@ -251,7 +259,7 @@ bool FFolioInputPreprocessor::HandleKeyUpEvent(FSlateApplication& SlateApp, cons
 		return true;
 	}
 
-	SFolioCanvas* Canvas = CanvasForEvent(SlateApp, InKeyEvent);
+	const auto Canvas = CanvasForEvent(SlateApp, InKeyEvent, /*bMayReclaim*/ false);
 	if (!Canvas)
 	{
 		return false;
@@ -285,11 +293,11 @@ bool FFolioInputPreprocessor::HandleAnalogInputEvent(FSlateApplication& SlateApp
 	// A resting stick reports zero every frame. Reclaiming focus off the back of that would fight
 	// the action router continuously, so only a real push counts as intent.
 	const bool bPushed = FMath::Abs(InAnalogInputEvent.GetAnalogValue()) >= 0.2f;
-	SFolioCanvas* Canvas = CanvasForEvent(SlateApp, InAnalogInputEvent, bPushed);
+	const auto Canvas = CanvasForEvent(SlateApp, InAnalogInputEvent, bPushed);
 
 	if (Tracing() && bPushed)
 	{
-		Trace(TEXT("analog"), InAnalogInputEvent, InAnalogInputEvent.GetKey(), Canvas, Canvas != nullptr);
+		Trace(TEXT("analog"), InAnalogInputEvent, InAnalogInputEvent.GetKey(), Canvas.Get(), Canvas.IsValid());
 	}
 
 	if (!Canvas)

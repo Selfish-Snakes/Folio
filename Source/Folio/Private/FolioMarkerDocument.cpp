@@ -96,7 +96,7 @@ void UFolioMarkerDocument::OnRegister()
 
 	// Bound before the document loads, because a document resolves its bindings as it loads and RmlUi
 	// gives no way to attach a model afterwards.
-	ApplyBindings();
+	Bindings.Attach(*Host, this);
 
 	if (!DocumentPath.IsEmpty())
 	{
@@ -107,6 +107,11 @@ void UFolioMarkerDocument::OnRegister()
 void UFolioMarkerDocument::OnUnregister()
 {
 	LiveMarkers.RemoveSingleSwap(this);
+	if (Host)
+	{
+		Host->Retire([View = Host] { View->Destroy(); });
+	}
+	Placement = {};
 	Host.Reset();
 	bOnScreen = false;
 
@@ -465,36 +470,24 @@ void UFolioMarkerDocument::LoadDocument(const FString& InDocumentPath)
 	}
 }
 
-void UFolioMarkerDocument::BindViewModel(const FString& ModelName, UObject* Source, const bool bPollEveryFrame)
+bool UFolioMarkerDocument::BindViewModel(const FString& ModelName, UObject* Source, const bool bPollEveryFrame)
 {
-	if (ModelName.IsEmpty() || !Source)
-	{
-		return;
-	}
-
-	FBinding& Binding = Bindings.AddDefaulted_GetRef();
-	Binding.ModelName = ModelName;
-	Binding.Source = Source;
-	Binding.bPollEveryFrame = bPollEveryFrame;
-
-	ApplyBindings();
+	return Bindings.Bind(Host.Get(), ModelName, Source, bPollEveryFrame);
 }
 
-void UFolioMarkerDocument::ApplyBindings()
+bool UFolioMarkerDocument::UnbindViewModel(const FString& ModelName)
 {
-	if (!Host.IsValid())
-	{
-		return;
-	}
+	return Bindings.Unbind(Host.Get(), ModelName);
+}
 
-	for (const FBinding& Binding : Bindings)
-	{
-		UObject* Source = Binding.Source.Get();
-		if (Source && !Host->HasObjectModel(Binding.ModelName))
-		{
-			Host->BindObjectModel(Binding.ModelName, Source, Binding.bPollEveryFrame);
-		}
-	}
+void UFolioMarkerDocument::UnbindAllViewModels()
+{
+	Bindings.Clear(Host.Get());
+}
+
+void UFolioMarkerDocument::SetViewModelsActive(const bool bActive)
+{
+	Bindings.SetActive(Host.Get(), bActive);
 }
 
 void UFolioMarkerDocument::MarkDirty()

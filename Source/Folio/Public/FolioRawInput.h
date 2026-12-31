@@ -81,6 +81,9 @@ namespace Folio
 
 		void PointerLeave();
 
+		/** A captured element must not inherit the next gesture when its view returns. */
+		void CancelPointer() { Captured = nullptr; PointerLeave(); }
+
 		/** Offered to the focused element first. False to carry on with the document's own handling. */
 		bool Key(Rml::Context& Context, const FKeyEvent& KeyEvent, bool bDown);
 		bool Char(Rml::Context& Context, const FCharacterEvent& CharacterEvent);

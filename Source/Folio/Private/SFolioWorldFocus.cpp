@@ -31,7 +31,7 @@ void SFolioWorldFocus::Construct(const FArguments&, FFolioDocumentHost* InHost, 
 
 void SFolioWorldFocus::Attach(FFolioDocumentHost* InHost, const bool bNavigates, FSimpleDelegate InOnBack)
 {
-	if (!InHost || !GEngine || !GEngine->GameViewport || !FSlateApplication::IsInitialized())
+	if (!InHost || !InHost->IsInputActive() || !GEngine || !GEngine->GameViewport || !FSlateApplication::IsInitialized())
 	{
 		return;
 	}
@@ -62,17 +62,41 @@ void SFolioWorldFocus::Detach(const FFolioDocumentHost* InHost)
 		return;
 	}
 
-	if (GEngine && GEngine->GameViewport)
+	// A different document can take the sink directly. CancelInput calls back into Detach
+	// with model delivery disabled, so releasing confirm cannot submit the old command.
+	if (SinkHost->IsInputActive() && (Sink->bNavigates || !Sink->Claimed.IsEmpty() || !Sink->RawKeys.IsEmpty()))
 	{
-		GEngine->GameViewport->RemoveViewportWidgetContent(Sink.ToSharedRef());
+		SinkHost->CancelInput();
+		return;
 	}
 
-	Sink.Reset();
+	const auto Previous = MoveTemp(Sink);
+	FFolioDocumentHost* const PreviousHost = SinkHost;
 	SinkHost = nullptr;
+	Previous->Host = nullptr;
+	const bool bHadFocus = Previous->HasKeyboardFocus();
+	Previous->Analog.Reset();
+	if (!Previous->Claimed.IsEmpty() && PreviousHost->GetDocument())
+	{
+		PreviousHost->GetDocument()->Focus();
+		for (const auto& [PhysicalKey, Held] : Previous->Claimed)
+		{
+			if (Held != Rml::Input::KI_UNKNOWN)
+			{
+				PreviousHost->GetContext()->ProcessKeyUp(Held, 0);
+			}
+		}
+	}
+	Previous->Claimed.Reset();
+	Previous->RawKeys.Reset();
+	if (GEngine && GEngine->GameViewport)
+	{
+		GEngine->GameViewport->RemoveViewportWidgetContent(Previous.ToSharedRef());
+	}
 
 	// Handed back explicitly. Removing a focused widget leaves focus nowhere, and the symptom is a game
 	// that stops answering the keyboard entirely once a terminal has been used.
-	if (FSlateApplication::IsInitialized())
+	if (bHadFocus && !Sink && FSlateApplication::IsInitialized())
 	{
 		FSlateApplication::Get().SetUserFocusToGameViewport(0, EFocusCause::SetDirectly);
 	}
@@ -80,12 +104,12 @@ void SFolioWorldFocus::Detach(const FFolioDocumentHost* InHost)
 
 bool SFolioWorldFocus::IsActive()
 {
-	return Sink.IsValid();
+	return Sink.IsValid() && SinkHost->IsInputActive();
 }
 
 void SFolioWorldFocus::ReclaimFocus(FSlateApplication& SlateApp, const int32 UserIndex)
 {
-	if (!Sink.IsValid())
+	if (!IsActive())
 	{
 		return;
 	}
@@ -102,22 +126,26 @@ void SFolioWorldFocus::ReclaimFocus(FSlateApplication& SlateApp, const int32 Use
 		return;
 	}
 
-	SlateApp.SetUserFocus(UserIndex, Sink, EFocusCause::SetDirectly);
+	const auto Target = Sink;
+	SlateApp.SetUserFocus(UserIndex, Target, EFocusCause::SetDirectly);
 }
 
 bool SFolioWorldFocus::RouteGamepadKeyDown(const FKeyEvent& KeyEvent)
 {
-	return Sink.IsValid() && Sink->OnKeyDown(FGeometry(), KeyEvent).IsEventHandled();
+	const auto Target = Sink;
+	return Target && Target->OnKeyDown(FGeometry(), KeyEvent).IsEventHandled();
 }
 
 bool SFolioWorldFocus::RouteGamepadKeyUp(const FKeyEvent& KeyEvent)
 {
-	return Sink.IsValid() && Sink->OnKeyUp(FGeometry(), KeyEvent).IsEventHandled();
+	const auto Target = Sink;
+	return Target && Target->OnKeyUp(FGeometry(), KeyEvent).IsEventHandled();
 }
 
 bool SFolioWorldFocus::RouteGamepadAnalog(const FAnalogInputEvent& AnalogEvent)
 {
-	return Sink.IsValid() && Sink->OnAnalogValueChanged(FGeometry(), AnalogEvent).IsEventHandled();
+	const auto Target = Sink;
+	return Target && Target->OnAnalogValueChanged(FGeometry(), AnalogEvent).IsEventHandled();
 }
 
 bool SFolioWorldFocus::IsTakingText() const
@@ -129,7 +157,7 @@ bool SFolioWorldFocus::SendNavigation(const Rml::Input::KeyIdentifier Key, const
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(FolioWorldFocus::SendNavigation);
 
-	Rml::Context* Context = Host ? Host->GetContext() : nullptr;
+	Rml::Context* Context = Host && Host->IsInputActive() ? Host->GetContext() : nullptr;
 	if (!Context)
 	{
 		return false;
@@ -139,8 +167,12 @@ bool SFolioWorldFocus::SendNavigation(const Rml::Input::KeyIdentifier Key, const
 	// held misbehaves the next time the same key arrives.
 	const Rml::Element* Before = Context->GetFocusElement();
 	bool bConsumed = !Context->ProcessKeyDown(Key, Modifiers);
+	if (!Host)
+	{
+		return true;
+	}
 	bConsumed |= Folio::WrapNavigation(*Context, Key, Before);
-	if (bRelease)
+	if (Host && bRelease)
 	{
 		Context->ProcessKeyUp(Key, Modifiers);
 	}
@@ -179,7 +211,7 @@ bool SFolioWorldFocus::ClaimsKey(const FKey& Key) const
 
 void SFolioWorldFocus::Tick(const FGeometry&, const double, const float DeltaTime)
 {
-	if (!Host || IsTakingText())
+	if (!Host || !Host->IsInputActive() || IsTakingText())
 	{
 		return;
 	}
@@ -201,14 +233,22 @@ FReply SFolioWorldFocus::OnKeyDown(const FGeometry&, const FKeyEvent& KeyEvent)
 		return FReply::Unhandled();
 	}
 
-	Rml::Context* Context = Host ? Host->GetContext() : nullptr;
+	Rml::Context* Context = Host && Host->IsInputActive() ? Host->GetContext() : nullptr;
 	if (!Context)
 	{
 		return FReply::Unhandled();
 	}
 
+	if (KeyEvent.IsRepeat() && !Claimed.Contains(KeyEvent.GetKey()) && !RawKeys.Contains(KeyEvent.GetKey()))
+	{
+		return FReply::Unhandled();
+	}
 	Host->MarkDirty(TEXT("world key down"));
 	FFolioModule::Get().SetInputDevice(Folio::DeviceForKey(KeyEvent.GetKey()));
+	if (!Host)
+	{
+		return FReply::Handled();
+	}
 
 	if (Host->GetRawInput().Key(*Context, KeyEvent, /*bDown*/ true))
 	{
@@ -231,15 +271,20 @@ FReply SFolioWorldFocus::OnKeyDown(const FGeometry&, const FKeyEvent& KeyEvent)
 			return FReply::Unhandled();
 		}
 
+		Claimed.Add(KeyEvent.GetKey(), Key);
 		const Rml::Element* Before = Context->GetFocusElement();
 		bool bConsumed = !Context->ProcessKeyDown(Key, Modifiers);
+		if (!Host)
+		{
+			return FReply::Handled();
+		}
 		bConsumed |= bArrow && !IsTakingText() && Folio::WrapNavigation(*Context, Key, Before);
 		if (bConsumed || bClaimed)
 		{
-			Claimed.Add(KeyEvent.GetKey());
 			return FReply::Handled();
 		}
 
+		Claimed.Remove(KeyEvent.GetKey());
 		return FReply::Unhandled();
 	}
 
@@ -252,10 +297,11 @@ FReply SFolioWorldFocus::OnKeyDown(const FGeometry&, const FKeyEvent& KeyEvent)
 	if (const Rml::Input::KeyIdentifier Nav = Folio::ToNavigationKey(KeyEvent.GetKey(), Extra);
 		Nav != Rml::Input::KI_UNKNOWN)
 	{
-		Claimed.Add(KeyEvent.GetKey());
-		const bool bConsumed = SendNavigation(Nav, Modifiers | Extra, !Folio::IsHeldNavigationKey(Nav));
+		const bool bHeld = Folio::IsHeldNavigationKey(Nav);
+		Claimed.Add(KeyEvent.GetKey(), bHeld ? Nav : Rml::Input::KI_UNKNOWN);
+		const bool bConsumed = SendNavigation(Nav, Modifiers | Extra, !bHeld);
 		// The pad's back that nothing in the document acted on is the game's to answer, as on the canvas.
-		if (Nav == Rml::Input::KI_ESCAPE && !bConsumed)
+		if (Host && Nav == Rml::Input::KI_ESCAPE && !bConsumed)
 		{
 			OnBack.ExecuteIfBound();
 		}
@@ -264,7 +310,7 @@ FReply SFolioWorldFocus::OnKeyDown(const FGeometry&, const FKeyEvent& KeyEvent)
 
 	if (bClaimed)
 	{
-		Claimed.Add(KeyEvent.GetKey());
+		Claimed.Add(KeyEvent.GetKey(), Rml::Input::KI_UNKNOWN);
 		return FReply::Handled();
 	}
 
@@ -277,7 +323,7 @@ FReply SFolioWorldFocus::OnKeyUp(const FGeometry&, const FKeyEvent& KeyEvent)
 
 	if (RawKeys.Remove(KeyEvent.GetKey()) > 0)
 	{
-		if (Rml::Context* Context = Host ? Host->GetContext() : nullptr)
+		if (Rml::Context* Context = Host && Host->IsInputActive() ? Host->GetContext() : nullptr)
 		{
 			Host->GetRawInput().Key(*Context, KeyEvent, /*bDown*/ false);
 		}
@@ -286,20 +332,14 @@ FReply SFolioWorldFocus::OnKeyUp(const FGeometry&, const FKeyEvent& KeyEvent)
 
 	// A release is only ours if the press was. Anything else belongs to whoever took the press, and
 	// swallowing it is what strands a held movement key.
-	if (Claimed.Remove(KeyEvent.GetKey()) == 0)
+	Rml::Input::KeyIdentifier Key;
+	if (!Claimed.RemoveAndCopyValue(KeyEvent.GetKey(), Key))
 	{
 		return FReply::Unhandled();
 	}
 
-	Rml::Context* Context = Host ? Host->GetContext() : nullptr;
-	Rml::Input::KeyIdentifier Key = Context ? Folio::ToRmlKey(KeyEvent.GetKey()) : Rml::Input::KI_UNKNOWN;
-	if (Key == Rml::Input::KI_UNKNOWN && Context)
-	{
-		// A pad's confirm went down without coming up, and this is its release.
-		const Rml::Input::KeyIdentifier Nav = Folio::ToNavigationKey(KeyEvent.GetKey());
-		Key = Folio::IsHeldNavigationKey(Nav) ? Nav : Rml::Input::KI_UNKNOWN;
-	}
-	if (Key != Rml::Input::KI_UNKNOWN)
+	Rml::Context* Context = Host && Host->IsInputActive() ? Host->GetContext() : nullptr;
+	if (Context && Key != Rml::Input::KI_UNKNOWN)
 	{
 		Context->ProcessKeyUp(Key, Folio::ToRmlModifiers(KeyEvent.GetModifierKeys()));
 	}
@@ -315,7 +355,7 @@ FReply SFolioWorldFocus::OnKeyChar(const FGeometry&, const FCharacterEvent& Char
 		return FReply::Unhandled();
 	}
 
-	Rml::Context* Context = Host ? Host->GetContext() : nullptr;
+	Rml::Context* Context = Host && Host->IsInputActive() ? Host->GetContext() : nullptr;
 	if (!Context)
 	{
 		return FReply::Unhandled();
@@ -341,14 +381,14 @@ FReply SFolioWorldFocus::OnKeyChar(const FGeometry&, const FCharacterEvent& Char
 
 FReply SFolioWorldFocus::OnAnalogValueChanged(const FGeometry&, const FAnalogInputEvent& AnalogEvent)
 {
-	if (Rml::Context* Context = Host ? Host->GetContext() : nullptr;
+	if (Rml::Context* Context = Host && Host->IsInputActive() ? Host->GetContext() : nullptr;
 		Context && Host->GetRawInput().Analog(*Context, AnalogEvent.GetKey(), AnalogEvent.GetAnalogValue()))
 	{
 		Analog.Reset();
 		return FReply::Handled();
 	}
 
-	if (!Host || !bNavigates)
+	if (!Host || !Host->IsInputActive() || !bNavigates)
 	{
 		return FReply::Unhandled();
 	}
@@ -366,11 +406,10 @@ FReply SFolioWorldFocus::OnAnalogValueChanged(const FGeometry&, const FAnalogInp
 
 void SFolioWorldFocus::OnFocusLost(const FFocusEvent& FocusEvent)
 {
-	// A stick held while focus moves elsewhere would otherwise keep repeating into this document.
-	Analog.Reset();
-
-	// Releases now go wherever focus went, so nothing here may still be waiting for them.
-	Claimed.Reset();
-	RawKeys.Reset();
+	// Detach needs the held keys until the host has closed its delivery gate.
+	if (Host)
+	{
+		Host->CancelInput();
+	}
 	SLeafWidget::OnFocusLost(FocusEvent);
 }

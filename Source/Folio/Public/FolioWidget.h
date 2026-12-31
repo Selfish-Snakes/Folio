@@ -2,10 +2,10 @@
 
 #include "Components/Widget.h"
 #include "FolioDocumentPath.h"
+#include "FolioViewModelBindings.h"
 
 #include "CoreMinimal.h"
 
-#include "FolioScale.h"
 #include "FolioUpdateThread.h"
 
 #include "FolioWidget.generated.h"
@@ -17,23 +17,6 @@ namespace Rml
 {
 	class Element;
 }
-
-/** One requested binding, kept so it can be applied before the document loads and again on rebuild. */
-USTRUCT()
-struct FFolioViewModelBinding
-{
-	GENERATED_BODY()
-
-	UPROPERTY()
-	FString ModelName;
-
-	/** Strong: a view model handed to a widget and referenced nowhere else must not be collected. */
-	UPROPERTY()
-	TObjectPtr<UObject> Source;
-
-	UPROPERTY()
-	bool bPollEveryFrame = true;
-};
 
 /**
  * A document as a UMG widget, so it can sit in a game's existing widget tree.
@@ -191,6 +174,22 @@ public:
 	FOLIO_API bool BindViewModel(
 		UPARAM(meta = (GetOptions = "Folio.FolioDocumentPathLibrary.GetModelOptions")) const FString& ModelName,
 		UObject* Source, bool bPollEveryFrame = true);
+
+	/** Release this assignment. Preview samples cannot take its place. */
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	FOLIO_API bool UnbindViewModel(const FString& ModelName);
+
+	/** Release every source on close or before returning this view to a pool. */
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	FOLIO_API void UnbindAllViewModels();
+
+	/** Disable input and pending requests during cover without dropping the assigned sources. */
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	FOLIO_API void SetViewModelsActive(bool bActive);
+
+	/** Also reports a binding that could not mount when the view was built. */
+	UFUNCTION(BlueprintPure, Category = "Folio")
+	bool HasViewModelError(const FString& ModelName) const { return Bindings.HasError(ModelName); }
 
 	/**
 	 * Writes one inline property on an element, by id, and marks the document dirty.
@@ -447,9 +446,6 @@ protected:
 	FOLIO_API virtual TSharedRef<SWidget> RebuildWidget() override;
 
 private:
-	/** Applies every requested binding to the canvas. Must run before the document loads. */
-	void ApplyBindings();
-
 	/** @return The element with that id in the document that is up, or null. */
 	Rml::Element* ResolveElement(const FString& ElementId) const;
 
@@ -462,8 +458,8 @@ private:
 
 	bool bRemoveWhenDocumentHidden = false;
 
-	UPROPERTY()
-	TArray<FFolioViewModelBinding> Bindings;
+	UPROPERTY(Transient)
+	FFolioViewModelBindings Bindings;
 
 	/** Names this widget put in the registry, so they can be taken back out. */
 	TSet<FName> OwnedTextures;

@@ -3,6 +3,7 @@
 #include "Components/SceneComponent.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "FolioDocumentPath.h"
+#include "FolioViewModelBindings.h"
 #include "FolioUpdateThread.h"
 
 #include "CoreMinimal.h"
@@ -256,6 +257,22 @@ public:
 		UPARAM(meta = (GetOptions = "Folio.FolioDocumentPathLibrary.GetModelOptions")) const FString& ModelName,
 		UObject* Source, bool bPollEveryFrame = true);
 
+	/** Release this assignment. Preview samples cannot take its place. */
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	bool UnbindViewModel(const FString& ModelName);
+
+	/** Release every source on close or before returning this view to a pool. */
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	void UnbindAllViewModels();
+
+	/** Disable input and pending requests during cover without dropping the assigned sources. */
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	void SetViewModelsActive(bool bActive);
+
+	/** Also reports a binding that could not mount when the view was built. */
+	UFUNCTION(BlueprintPure, Category = "Folio")
+	bool HasViewModelError(const FString& ModelName) const { return Bindings.HasError(ModelName); }
+
 	/** Says the document changed, for game code that reaches into it directly. */
 	UFUNCTION(BlueprintCallable, Category = "Folio")
 	void MarkDirty();
@@ -476,15 +493,7 @@ public:
 #endif
 
 private:
-	/** One requested binding, kept so it survives a re-register the way the widget's do. */
-	struct FPendingBinding
-	{
-		FString ModelName;
-		TWeakObjectPtr<UObject> Source;
-		bool bPollEveryFrame = true;
-	};
-
-	void ApplyBindings();
+	void CancelPointerInput();
 
 	/**
 	 * Drops the recordings, waiting first if a frame is still reading one.
@@ -616,7 +625,8 @@ private:
 	/** What the sink was last told, so a change between the two levels reaches it. */
 	bool bLastNavigating = false;
 
-	TArray<FPendingBinding> Bindings;
+	UPROPERTY(Transient)
+	FFolioViewModelBindings Bindings;
 
 	/**
 	 * Re-recorded only when the document actually updated.
@@ -647,7 +657,4 @@ private:
 
 	/** The target size the pending worker update was asked for at, which its draw goes into. */
 	FIntPoint RequestedTargetSize = FIntPoint::ZeroValue;
-
-	UPROPERTY(Transient)
-	TArray<TObjectPtr<UObject>> BoundSources;
 };

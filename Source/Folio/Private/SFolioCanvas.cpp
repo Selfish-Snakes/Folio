@@ -7,6 +7,7 @@
 
 #include "FolioModule.h"
 #include "FolioRenderInterface.h"
+#include "FolioScale.h"
 #include "FolioScreenElement.h"
 #include "FolioInvalidation.h"
 #include "FolioResolveShader.h"
@@ -120,6 +121,8 @@ void SFolioCanvas::Construct(const FArguments& InArgs)
 	}
 
 	SetSizeToContent(InArgs._SizeToContent, InArgs._MaxContentWidth);
+	Host.OnInputCancelled = [this] { CancelGestures(); };
+	Host.OnInputResumed = [this] { RefreshInteractive(); };
 
 	// Sounds are the canvas's rather than the host's: a world-space document has no UI audio of its own
 	// and would not want the same events. The listener holds the document, so it lets go while the
@@ -160,7 +163,59 @@ SFolioCanvas::~SFolioCanvas()
 	LiveCanvases.RemoveSingleSwap(this);
 	FFolioModule::Get().OnInputDeviceChanged().Remove(DeviceChanged);
 	Sounds.Detach();
+	Host.OnInputCancelled = nullptr;
+	Host.OnInputResumed = nullptr;
 	Host.Destroy();
+}
+
+void SFolioCanvas::SetInputActive(const bool bActive)
+{
+	Host.SetInputActive(bActive);
+	RefreshInteractive();
+}
+
+void SFolioCanvas::CancelGestures()
+{
+	// ReleaseCapture calls OnMouseCaptureLost synchronously. Retire our presses first.
+	const auto Buttons = MoveTemp(PointerPresses);
+	const auto Keys = MoveTemp(KeyPresses);
+	Analog.Reset();
+	MouseTravel = 0.0f;
+	LastMousePosition.Reset();
+
+	// The host has disabled command delivery. End a drag outside the document, and move
+	// focus off a held confirm button so RmlUi releases its :active state without a click.
+	if (Rml::Context* Context = Host.GetContext())
+	{
+		Context->ProcessMouseLeave();
+		for (const auto& [Key, Press] : Buttons)
+		{
+			Context->ProcessMouseButtonUp(Folio::ToRmlMouseButton(Key), 0);
+		}
+		if (!Keys.IsEmpty() && Host.GetDocument())
+		{
+			Host.GetDocument()->Focus();
+			for (const auto& [Key, Press] : Keys)
+			{
+				if (Press.Held != Rml::Input::KI_UNKNOWN)
+				{
+					Context->ProcessKeyUp(Press.Held, 0);
+				}
+			}
+		}
+	}
+
+	if (FSlateApplication::IsInitialized())
+	{
+		for (const auto& [Key, Press] : Buttons)
+		{
+			const TSharedPtr<FSlateUser> User = FSlateApplication::Get().GetUser(Press.User);
+			if (User && User->GetPointerCaptor(Press.Pointer).Get() == this)
+			{
+				User->ReleaseCapture(Press.Pointer);
+			}
+		}
+	}
 }
 
 void SFolioCanvas::SetInteractive(const bool bInInteractive)
@@ -200,13 +255,18 @@ void SFolioCanvas::ReadDocumentInteractive()
 
 void SFolioCanvas::RefreshInteractive()
 {
+	const bool bWasInteractive = IsInteractive();
 	bInteractive = bDebuggerHold || (bHostInteractive && bDocumentInteractive && !IsForcedNonInteractive());
+	if (bWasInteractive && !bInteractive)
+	{
+		Host.CancelInput();
+	}
 
 	// Hit-test invisible rather than merely unfocusable: the mouse has to reach the game behind a HUD
 	// as well, and a leaf widget that answers a hit test still swallows a click it does nothing with.
-	SetVisibility(bInteractive ? EVisibility::Visible : EVisibility::HitTestInvisible);
+	SetVisibility(IsInteractive() ? EVisibility::Visible : EVisibility::HitTestInvisible);
 
-	if (!bInteractive && FSlateApplication::IsInitialized())
+	if (!IsInteractive() && FSlateApplication::IsInitialized())
 	{
 		// Whatever focus it already had has to go, or the widget stays the focus target until
 		// something else claims it and the game keeps missing input.
@@ -488,7 +548,7 @@ void SFolioCanvas::Tick(const FGeometry& AllottedGeometry, const double InCurren
 
 	// A held stick becomes repeated presses here, where there is a clock. Suppressed while a text field
 	// has focus, for the same reason letters are not directions there.
-	if (bGameThread && !IsTakingText())
+	if (bGameThread && IsInteractive() && !IsTakingText())
 	{
 		if (const Rml::Input::KeyIdentifier Nav = Analog.Advance(InDeltaTime);
 			Nav != Rml::Input::KI_UNKNOWN)
@@ -541,7 +601,7 @@ void SFolioCanvas::Tick(const FGeometry& AllottedGeometry, const double InCurren
 	// Not conditional on holding Slate focus. A screen that has only just come up has often not been
 	// handed it yet, and every one of those was a screen the player had to press a direction at before
 	// anything on it lit up.
-	if (bInteractive && bGameThread)
+	if (bGameThread && IsInteractive())
 	{
 		FocusFirstElement();
 	}
@@ -1032,8 +1092,9 @@ FVector2f SFolioCanvas::ToContextSpace(const FGeometry& MyGeometry, const FPoint
 
 FReply SFolioCanvas::OnMouseMove(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
 {
+	const uint64 Generation = Host.GetInputGeneration();
 	Rml::Context* Context = Host.GetContext();
-	if (!Context)
+	if (!IsInteractive() || !Context)
 	{
 		return FReply::Unhandled();
 	}
@@ -1063,7 +1124,7 @@ FReply SFolioCanvas::OnMouseMove(const FGeometry& MyGeometry, const FPointerEven
 	// move is dropped before RmlUi sees it, so no hover can exist on a pad or a keyboard at all:
 	// there is one highlight on screen, it is the focus ring, and it is the thing confirm presses.
 	// A real move takes the device back a few lines above and this stops applying on the same event.
-	if (FFolioModule::Get().GetInputDevice() != Folio::EInputDevice::Mouse)
+	if (Generation != Host.GetInputGeneration() || FFolioModule::Get().GetInputDevice() != Folio::EInputDevice::Mouse)
 	{
 		return FReply::Unhandled();
 	}
@@ -1087,7 +1148,10 @@ FReply SFolioCanvas::OnMouseMove(const FGeometry& MyGeometry, const FPointerEven
 
 	MarkDirty(TEXT("mouse move"));
 	Context->ProcessMouseMove(Position.X, Position.Y, Modifiers);
-	Host.GetRawInput().PointerMove(*Context, Local, MouseEvent.GetModifierKeys());
+	if (Generation == Host.GetInputGeneration())
+	{
+		Host.GetRawInput().PointerMove(*Context, Local, MouseEvent.GetModifierKeys());
+	}
 
 	return FReply::Unhandled();
 }
@@ -1101,12 +1165,17 @@ FReply SFolioCanvas::OnMouseButtonDown(const FGeometry& MyGeometry, const FPoint
 
 	const int32 Button = Folio::ToRmlMouseButton(MouseEvent.GetEffectingButton());
 	Rml::Context* Context = Host.GetContext();
-	if (!Context || Button < 0)
+	if (!IsInteractive() || !Context || Button < 0)
 	{
 		return FReply::Unhandled();
 	}
 
+	const uint64 Generation = Host.GetInputGeneration();
 	NoteDevice(Folio::EInputDevice::Mouse);
+	if (Generation != Host.GetInputGeneration())
+	{
+		return FReply::Handled();
+	}
 
 	// RmlUi resolves a click against the element under the cursor, and it only knows where
 	// that is from the last move. A click without a preceding move over the widget - which is
@@ -1115,19 +1184,32 @@ FReply SFolioCanvas::OnMouseButtonDown(const FGeometry& MyGeometry, const FPoint
 	const FVector2f Local = ToContextSpace(MyGeometry, MouseEvent);
 	const int32 Modifiers = Folio::ToRmlModifiers(MouseEvent.GetModifierKeys());
 	Context->ProcessMouseMove(FMath::RoundToInt(Local.X), FMath::RoundToInt(Local.Y), Modifiers);
+	if (Generation != Host.GetInputGeneration())
+	{
+		return FReply::Handled();
+	}
+
+	const FKey Pressed = MouseEvent.GetEffectingButton();
+	PointerPresses.Add(Pressed, FPointerPress{MouseEvent.GetUserIndex(), MouseEvent.GetPointerIndex()});
 	const bool bHitNothing = Context->ProcessMouseButtonDown(Button, Modifiers);
+	if (Generation != Host.GetInputGeneration())
+	{
+		return FReply::Handled();
+	}
 	Host.GetRawInput().PointerButton(*Context, Local, MouseEvent.GetEffectingButton(), /*bDown*/ true,
 		bDoubleClicking, MouseEvent.GetModifierKeys());
+	if (Generation != Host.GetInputGeneration())
+	{
+		return FReply::Handled();
+	}
 
 	// A release that went to the game under capture never comes back here, so a stale entry is cleared
 	// on the next press this canvas claims.
-	const FKey Pressed = MouseEvent.GetEffectingButton();
 	if (bPassThroughEmptySpace && bHitNothing)
 	{
-		PassedPresses.Add(Pressed);
+		PointerPresses.FindChecked(Pressed).bPassedThrough = true;
 		return FReply::Unhandled();
 	}
-	PassedPresses.Remove(Pressed);
 
 	/*
 	 * A right click, as its own event.
@@ -1145,6 +1227,11 @@ FReply SFolioCanvas::OnMouseButtonDown(const FGeometry& MyGeometry, const FPoint
 		}
 	}
 
+	if (Generation != Host.GetInputGeneration())
+	{
+		return FReply::Handled();
+	}
+
 	// Capturing keeps the release paired with the press even if the cursor leaves, and taking
 	// keyboard focus is what lets a text field receive characters.
 	return FReply::Handled().CaptureMouse(SharedThis(this)).SetUserFocus(SharedThis(this), EFocusCause::Mouse);
@@ -1158,31 +1245,54 @@ FReply SFolioCanvas::OnMouseButtonDoubleClick(const FGeometry& MyGeometry, const
 
 FReply SFolioCanvas::OnMouseButtonUp(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
 {
-	// Input changes something by definition, even when RmlUi decides not to act on it: a focus ring,
-	// a hover state, a caret position. Marked here rather than beside each Process call so a handler
-	// added later cannot forget.
-	MarkDirty(TEXT("mouse up"));
-
-	const int32 Button = Folio::ToRmlMouseButton(MouseEvent.GetEffectingButton());
+	const FKey Released = MouseEvent.GetEffectingButton();
+	const FPointerPress* Press = PointerPresses.Find(Released);
 	Rml::Context* Context = Host.GetContext();
-	if (!Context || Button < 0)
+	if (!IsInteractive() || !Context || !Press ||
+		Press->User != MouseEvent.GetUserIndex() || Press->Pointer != MouseEvent.GetPointerIndex())
 	{
 		return FReply::Unhandled();
 	}
 
+	const bool bPassedThrough = Press->bPassedThrough;
+	const uint64 Generation = Host.GetInputGeneration();
+	MarkDirty(TEXT("mouse up"));
 	const FVector2f Local = ToContextSpace(MyGeometry, MouseEvent);
 	const int32 Modifiers = Folio::ToRmlModifiers(MouseEvent.GetModifierKeys());
 	Context->ProcessMouseMove(FMath::RoundToInt(Local.X), FMath::RoundToInt(Local.Y), Modifiers);
-	Context->ProcessMouseButtonUp(Button, Modifiers);
-	Host.GetRawInput().PointerButton(*Context, Local, MouseEvent.GetEffectingButton(), /*bDown*/ false,
-		/*bDoubleClick*/ false, MouseEvent.GetModifierKeys());
+	if (Generation == Host.GetInputGeneration())
+	{
+		PointerPresses.Remove(Released);
+		Context->ProcessMouseButtonUp(Folio::ToRmlMouseButton(Released), Modifiers);
+	}
+	if (Generation == Host.GetInputGeneration())
+	{
+		Host.GetRawInput().PointerButton(*Context, Local, Released, /*bDown*/ false,
+			/*bDoubleClick*/ false, MouseEvent.GetModifierKeys());
+	}
 
-	if (PassedPresses.Remove(MouseEvent.GetEffectingButton()) > 0)
+	if (bPassedThrough)
 	{
 		return FReply::Unhandled();
 	}
 
+	for (const auto& [Key, Other] : PointerPresses)
+	{
+		if (!Other.bPassedThrough && Other.User == MouseEvent.GetUserIndex() && Other.Pointer == MouseEvent.GetPointerIndex())
+		{
+			return FReply::Handled();
+		}
+	}
 	return FReply::Handled().ReleaseMouseCapture();
+}
+
+void SFolioCanvas::OnMouseCaptureLost(const FCaptureLostEvent& Event)
+{
+	if (Host.IsInputActive() && !PointerPresses.IsEmpty())
+	{
+		Host.CancelInput();
+	}
+	SPanel::OnMouseCaptureLost(Event);
 }
 
 FReply SFolioCanvas::OnMouseWheel(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
@@ -1193,7 +1303,7 @@ FReply SFolioCanvas::OnMouseWheel(const FGeometry& MyGeometry, const FPointerEve
 	MarkDirty(TEXT("mouse wheel"));
 
 	Rml::Context* Context = Host.GetContext();
-	if (!Context)
+	if (!IsInteractive() || !Context)
 	{
 		return FReply::Unhandled();
 	}
@@ -1205,9 +1315,14 @@ FReply SFolioCanvas::OnMouseWheel(const FGeometry& MyGeometry, const FPointerEve
 	}
 
 	// RmlUi scrolls by lines with positive meaning down, which is the opposite sign to Slate.
+	const uint64 Generation = Host.GetInputGeneration();
 	const bool bHandled = !Context->ProcessMouseWheel(-MouseEvent.GetWheelDelta(),
 		Folio::ToRmlModifiers(MouseEvent.GetModifierKeys()));
 
+	if (Generation != Host.GetInputGeneration())
+	{
+		return FReply::Handled();
+	}
 	if (bPassThroughEmptySpace)
 	{
 		return bHandled || Context->IsMouseInteracting() ? FReply::Handled() : FReply::Unhandled();
@@ -1223,12 +1338,12 @@ void SFolioCanvas::OnMouseLeave(const FPointerEvent& MouseEvent)
 	// added later cannot forget.
 	MarkDirty(TEXT("mouse leave"));
 
-	if (Rml::Context* Context = Host.GetContext())
+	if (Rml::Context* Context = Host.GetContext(); IsInteractive() && Context)
 	{
 		// Without this the last hovered element keeps :hover indefinitely.
 		Context->ProcessMouseLeave();
+		Host.GetRawInput().PointerLeave();
 	}
-	Host.GetRawInput().PointerLeave();
 
 	SPanel::OnMouseLeave(MouseEvent);
 }
@@ -1238,7 +1353,7 @@ FReply SFolioCanvas::OnKeyDown(const FGeometry& MyGeometry, const FKeyEvent& Key
 	TRACE_CPUPROFILER_EVENT_SCOPE(FolioCanvas::OnKeyDown);
 
 	// The console owns the keyboard while it is up, whoever holds focus.
-	if (Folio::IsConsoleOpen())
+	if (!IsInteractive() || Folio::IsConsoleOpen())
 	{
 		return FReply::Unhandled();
 	}
@@ -1246,6 +1361,12 @@ FReply SFolioCanvas::OnKeyDown(const FGeometry& MyGeometry, const FKeyEvent& Key
 	// Input changes something by definition, even when RmlUi decides not to act on it: a focus ring,
 	// a hover state, a caret position. Marked here rather than beside each Process call so a handler
 	// added later cannot forget.
+	const FKey PhysicalKey = KeyEvent.GetKey();
+	const FKeyPress* Held = KeyPresses.Find(PhysicalKey);
+	if (KeyEvent.IsRepeat() && (!Held || Held->User != KeyEvent.GetUserIndex()))
+	{
+		return ClaimsKey(PhysicalKey) ? FReply::Handled() : FReply::Unhandled();
+	}
 	MarkDirty(TEXT("key down"));
 
 	Rml::Context* Context = Host.GetContext();
@@ -1260,11 +1381,22 @@ FReply SFolioCanvas::OnKeyDown(const FGeometry& MyGeometry, const FKeyEvent& Key
 		MouseTravel = 0.0f;
 	}
 
-	NoteDevice(Folio::DeviceForKey(KeyEvent.GetKey()));
-
-	if (Host.GetRawInput().Key(*Context, KeyEvent, /*bDown*/ true))
+	const uint64 Generation = Host.GetInputGeneration();
+	NoteDevice(Folio::DeviceForKey(PhysicalKey));
+	if (Generation != Host.GetInputGeneration())
 	{
-		RawKeys.Add(KeyEvent.GetKey());
+		return FReply::Handled();
+	}
+
+	const bool bRaw = Host.GetRawInput().Key(*Context, KeyEvent, /*bDown*/ true);
+	if (Generation != Host.GetInputGeneration())
+	{
+		return FReply::Handled();
+	}
+	FKeyPress& Press = KeyPresses.Add(PhysicalKey, FKeyPress{KeyEvent.GetUserIndex()});
+	if (bRaw)
+	{
+		Press.bRaw = true;
 		return FReply::Handled();
 	}
 
@@ -1296,8 +1428,13 @@ FReply SFolioCanvas::OnKeyDown(const FGeometry& MyGeometry, const FKeyEvent& Key
 			return FReply::Unhandled();
 		}
 
+		Press.Held = Key;
 		const Rml::Element* Before = Context->GetFocusElement();
 		bool bConsumed = !Context->ProcessKeyDown(Key, Modifiers);
+		if (Generation != Host.GetInputGeneration())
+		{
+			return FReply::Handled();
+		}
 		bConsumed |= bArrow && !IsTakingText() && Folio::WrapNavigation(*Context, Key, Before);
 
 		// Escape falls through by default, because it is how a document that has gone wrong gets
@@ -1338,11 +1475,11 @@ FReply SFolioCanvas::OnKeyDown(const FGeometry& MyGeometry, const FKeyEvent& Key
 		Nav != Rml::Input::KI_UNKNOWN)
 	{
 		const bool bHeld = Folio::IsHeldNavigationKey(Nav);
-		SendNavigation(Nav, Modifiers | Extra, !bHeld);
 		if (bHeld)
 		{
-			HeldNavigation.Add(KeyEvent.GetKey(), Nav);
+			Press.Held = Nav;
 		}
+		SendNavigation(Nav, Modifiers | Extra, !bHeld);
 		return FReply::Handled();
 	}
 
@@ -1399,7 +1536,7 @@ FReply SFolioCanvas::OnAnalogValueChanged(const FGeometry& MyGeometry, const FAn
 	MarkDirty(TEXT("analog"));
 
 	Rml::Context* Context = Host.GetContext();
-	if (!Context)
+	if (!IsInteractive() || !Context)
 	{
 		return FReply::Unhandled();
 	}
@@ -1434,7 +1571,7 @@ FReply SFolioCanvas::OnAnalogValueChanged(const FGeometry& MyGeometry, const FAn
 
 FCursorReply SFolioCanvas::OnCursorQuery(const FGeometry& MyGeometry, const FPointerEvent& CursorEvent) const
 {
-	if (Rml::Context* Context = Host.GetContext())
+	if (Rml::Context* Context = Host.GetContext(); IsInteractive() && Context)
 	{
 		if (const TOptional<EMouseCursor::Type> Cursor = const_cast<FFolioDocumentHost&>(Host).GetRawInput().GetCursor(*Context))
 		{
@@ -1446,6 +1583,10 @@ FCursorReply SFolioCanvas::OnCursorQuery(const FGeometry& MyGeometry, const FPoi
 
 FReply SFolioCanvas::OnFocusReceived(const FGeometry& MyGeometry, const FFocusEvent& FocusEvent)
 {
+	if (!IsInteractive())
+	{
+		return FReply::Unhandled();
+	}
 	FOLIO_RML_SCOPE();
 
 	MarkDirty(TEXT("focus received"));
@@ -1462,7 +1603,7 @@ void SFolioCanvas::OnDeviceChanged(const Folio::EInputDevice Device)
 	Rml::Context* Context = Host.GetContext();
 	Rml::ElementDocument* Document = Host.GetDocument();
 
-	if (!bInteractive || !Context || !Document)
+	if (!IsInteractive() || !Context || !Document)
 	{
 		return;
 	}
@@ -1513,7 +1654,7 @@ void SFolioCanvas::FocusFirstElement()
 	Rml::Context* Context = Host.GetContext();
 	Rml::ElementDocument* Document = Host.GetDocument();
 
-	if (!bInteractive || !Context || !Document)
+	if (!IsInteractive() || !Context || !Document)
 	{
 		return;
 	}
@@ -1575,17 +1716,10 @@ void SFolioCanvas::KeepFocus()
 
 void SFolioCanvas::OnFocusLost(const FFocusEvent& FocusEvent)
 {
-	// Input changes something by definition, even when RmlUi decides not to act on it: a focus ring,
-	// a hover state, a caret position. Marked here rather than beside each Process call so a handler
-	// added later cannot forget.
-	MarkDirty(TEXT("focus lost"));
-
-	// A stick held while focus moves elsewhere would otherwise keep repeating into this document.
-	Analog.Reset();
-
-	// The release goes to whoever has focus now. Dropped rather than sent: a click the player never finished
-	// is not one to make for them.
-	HeldNavigation.Reset();
+	if (IsInteractive())
+	{
+		Host.CancelInput();
+	}
 	SPanel::OnFocusLost(FocusEvent);
 }
 
@@ -1594,7 +1728,7 @@ bool SFolioCanvas::SendNavigation(const Rml::Input::KeyIdentifier Key, const int
 	TRACE_CPUPROFILER_EVENT_SCOPE(FolioCanvas::SendNavigation);
 
 	Rml::Context* Context = Host.GetContext();
-	if (!Context)
+	if (!IsInteractive() || !Context)
 	{
 		return false;
 	}
@@ -1603,19 +1737,32 @@ bool SFolioCanvas::SendNavigation(const Rml::Input::KeyIdentifier Key, const int
 	// chain only when the pointer moves, so without this the last hovered element keeps its
 	// highlight for as long as the cursor sits still, even once the page it belonged to is hidden.
 	// Two lit controls, and the stale one is the one that catches the eye.
+	const uint64 Generation = Host.GetInputGeneration();
 	Context->ProcessMouseLeave();
+	if (Generation != Host.GetInputGeneration())
+	{
+		return true;
+	}
 
 	// Down and up together. RmlUi navigates on the press, but an element left thinking a key is
 	// still held misbehaves the next time the same key arrives.
 	const Rml::Element* Before = Context->GetFocusElement();
 
 	bool bConsumed = !Context->ProcessKeyDown(Key, Modifiers);
+	if (Generation != Host.GetInputGeneration())
+	{
+		return true;
+	}
 	bConsumed |= Folio::WrapNavigation(*Context, Key, Before);
 	if (bRelease)
 	{
 		Context->ProcessKeyUp(Key, Modifiers);
 	}
 
+	if (Generation != Host.GetInputGeneration())
+	{
+		return true;
+	}
 	static const IConsoleVariable* TraceVar =
 		IConsoleManager::Get().FindConsoleVariable(TEXT("folio.Input.Trace"));
 
@@ -1664,55 +1811,41 @@ void SFolioCanvas::NoteDevice(const Folio::EInputDevice Device)
 FReply SFolioCanvas::OnKeyUp(const FGeometry& MyGeometry, const FKeyEvent& KeyEvent)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(FolioCanvas::OnKeyUp);
-
-	// The console owns the keyboard while it is up, whoever holds focus.
-	if (Folio::IsConsoleOpen())
+	if (!IsInteractive() || Folio::IsConsoleOpen())
 	{
 		return FReply::Unhandled();
 	}
 
-	// Input changes something by definition, even when RmlUi decides not to act on it: a focus ring,
-	// a hover state, a caret position. Marked here rather than beside each Process call so a handler
-	// added later cannot forget.
-	MarkDirty(TEXT("key up"));
-
-	Rml::Context* Context = Host.GetContext();
-
-	// A release follows its press, so a key the page took is released to the page even if focus moved meanwhile.
-	if (RawKeys.Remove(KeyEvent.GetKey()) > 0)
+	const FKey Key = KeyEvent.GetKey();
+	const FKeyPress* Held = KeyPresses.Find(Key);
+	if (!Held || Held->User != KeyEvent.GetUserIndex())
 	{
-		if (Context)
+		return ClaimsKey(Key) ? FReply::Handled() : FReply::Unhandled();
+	}
+
+	const FKeyPress Press = *Held;
+	KeyPresses.Remove(Key);
+	MarkDirty(TEXT("key up"));
+	if (Rml::Context* Context = Host.GetContext())
+	{
+		if (Press.bRaw)
 		{
 			Host.GetRawInput().Key(*Context, KeyEvent, /*bDown*/ false);
+			return FReply::Handled();
 		}
-		return FReply::Handled();
-	}
-
-	if (Rml::Input::KeyIdentifier Held; HeldNavigation.RemoveAndCopyValue(KeyEvent.GetKey(), Held))
-	{
-		if (Context)
+		if (Press.Held != Rml::Input::KI_UNKNOWN)
 		{
-			Context->ProcessKeyUp(Held, Folio::ToRmlModifiers(KeyEvent.GetModifierKeys()));
+			Context->ProcessKeyUp(Press.Held, Folio::ToRmlModifiers(KeyEvent.GetModifierKeys()));
+			return FReply::Handled();
 		}
-		return FReply::Handled();
 	}
-
-	const Rml::Input::KeyIdentifier Key = Folio::ToRmlKey(KeyEvent.GetKey());
-	if (!Context || Key == Rml::Input::KI_UNKNOWN)
-	{
-		// Paired with the press: a release reaching the game after its press did not leaves
-		// Enhanced Input holding an action down that nothing will ever complete.
-		return ClaimsKey(KeyEvent.GetKey()) ? FReply::Handled() : FReply::Unhandled();
-	}
-
-	Context->ProcessKeyUp(Key, Folio::ToRmlModifiers(KeyEvent.GetModifierKeys()));
-	return FReply::Handled();
+	return ClaimsKey(Key) ? FReply::Handled() : FReply::Unhandled();
 }
 
 FReply SFolioCanvas::OnKeyChar(const FGeometry& MyGeometry, const FCharacterEvent& CharacterEvent)
 {
 	// The console owns the keyboard while it is up, whoever holds focus.
-	if (Folio::IsConsoleOpen())
+	if (!IsInteractive() || Folio::IsConsoleOpen() || (CharacterEvent.IsRepeat() && KeyPresses.IsEmpty()))
 	{
 		return FReply::Unhandled();
 	}

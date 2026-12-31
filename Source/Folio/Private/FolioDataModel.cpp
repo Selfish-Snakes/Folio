@@ -264,7 +264,7 @@ FFolioDataModel::~FFolioDataModel() = default;
 TArray<FString> FFolioDataModel::DiscoverModelNames(const FString& DocumentText)
 {
 	TArray<FString> Names;
-	FRegexMatcher Matcher(FRegexPattern(TEXT("data-model\\s*=\\s*\"([^\"]+)\"")), DocumentText);
+	FRegexMatcher Matcher(FRegexPattern(TEXT("data-model\\s*=\\s*[\"']([^\"']+)[\"']")), DocumentText);
 	while (Matcher.FindNext())
 	{
 		Names.AddUnique(Matcher.GetCaptureGroup(1));

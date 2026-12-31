@@ -47,7 +47,7 @@ TSharedRef<SWidget> UFolioWidget::RebuildWidget()
 	}
 
 	// Built with no document on purpose. A document resolves its bindings as it loads, so every model
-	// has to exist first; passing the path here would load it before ApplyBindings could run and every
+	// has to exist first; passing the path here would load it before the bindings could mount and every
 	// binding would render as literal braces.
 	Canvas = SNew(SFolioCanvas)
 		.DesiredSize(DesiredSize)
@@ -100,26 +100,10 @@ TSharedRef<SWidget> UFolioWidget::RebuildWidget()
 		Canvas->ClaimKey(Key);
 	}
 
-	ApplyBindings();
+	Bindings.Attach(Canvas->GetHost(), this);
 	Canvas->LoadDocument(DocumentPath);
 
 	return Canvas.ToSharedRef();
-}
-
-void UFolioWidget::ApplyBindings()
-{
-	if (!Canvas.IsValid())
-	{
-		return;
-	}
-
-	for (const FFolioViewModelBinding& Binding : Bindings)
-	{
-		if (Binding.Source && !Canvas->HasObjectModel(Binding.ModelName))
-		{
-			Canvas->BindObjectModel(Binding.ModelName, Binding.Source, Binding.bPollEveryFrame);
-		}
-	}
 }
 
 void UFolioWidget::SynchronizeProperties()
@@ -150,6 +134,12 @@ void UFolioWidget::ReleaseSlateResources(const bool bReleaseChildren)
 	}
 	RevealHandle.Reset();
 
+	if (Canvas.IsValid())
+	{
+		Canvas->GetHost().Retire([View = Canvas] { View->GetHost().Destroy(); });
+		// TakeWidget would otherwise reuse the retired canvas while Slate still holds a reference.
+		MyWidget.Reset();
+	}
 	Canvas.Reset();
 
 	for (const FName Name : OwnedTextures)
@@ -172,56 +162,26 @@ void UFolioWidget::LoadDocument(const FString& InDocumentPath)
 
 bool UFolioWidget::BindViewModel(const FString& ModelName, UObject* Source, const bool bPollEveryFrame)
 {
-	FOLIO_RML_SCOPE();
+	return Bindings.Bind(Canvas.IsValid() ? &Canvas->GetHost() : nullptr, ModelName, Source, bPollEveryFrame);
+}
 
-	if (ModelName.IsEmpty() || !Source)
+bool UFolioWidget::UnbindViewModel(const FString& ModelName)
+{
+	return Bindings.Unbind(Canvas.IsValid() ? &Canvas->GetHost() : nullptr, ModelName);
+}
+
+void UFolioWidget::UnbindAllViewModels()
+{
+	Bindings.Clear(Canvas.IsValid() ? &Canvas->GetHost() : nullptr);
+}
+
+void UFolioWidget::SetViewModelsActive(const bool bActive)
+{
+	Bindings.SetActive(nullptr, bActive);
+	if (Canvas)
 	{
-		return false;
+		Canvas->SetInputActive(bActive);
 	}
-
-	// Recorded rather than only applied, so a rebuild - which a designer preview, a re-add to the
-	// viewport or a hot reload all cause - puts the same models back.
-	const int32 Existing = Bindings.IndexOfByPredicate(
-		[&ModelName](const FFolioViewModelBinding& Binding) { return Binding.ModelName.Equals(ModelName, ESearchCase::CaseSensitive); });
-
-	FFolioViewModelBinding Binding;
-	Binding.ModelName = ModelName;
-	Binding.Source = Source;
-	Binding.bPollEveryFrame = bPollEveryFrame;
-
-	if (Existing != INDEX_NONE)
-	{
-		Bindings[Existing] = MoveTemp(Binding);
-	}
-	else
-	{
-		Bindings.Add(MoveTemp(Binding));
-	}
-
-	if (!Canvas.IsValid())
-	{
-		// The widget has not been built yet, which is the ordinary case from OnInitialized.
-		// RebuildWidget applies this before it loads the document.
-		return true;
-	}
-
-	const bool bDocumentAlreadyUp = Canvas->GetDocument() != nullptr;
-	ApplyBindings();
-
-	if (bDocumentAlreadyUp)
-	{
-		// The document resolved its bindings without this model, and RmlUi gives no way to attach one
-		// afterwards. Rebuilding is what makes it visible, and doing it here rather than reporting it
-		// means the call does what it says whenever it is made.
-		UE_LOG(LogFolio, Log,
-			TEXT("BindViewModel('%s') arrived after '%s' had loaded, so the document is being rebuilt. ")
-			TEXT("Bind before the document loads to avoid it."),
-			*ModelName, *DocumentPath);
-
-		Canvas->ReloadDocument();
-	}
-
-	return true;
 }
 
 bool UFolioWidget::SetElementProperty(const FString& ElementId, const FString& Property, const FString& Value)
@@ -275,6 +235,7 @@ void UFolioWidget::HideDocument(const bool bRemoveWhenHidden)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(FolioWidget::HideDocument);
 
+	SetViewModelsActive(false);
 	bRemoveWhenDocumentHidden = bRemoveWhenHidden;
 	if (Canvas.IsValid())
 	{
@@ -288,6 +249,7 @@ void UFolioWidget::HideDocument(const bool bRemoveWhenHidden)
 
 void UFolioWidget::ShowDocument()
 {
+	SetViewModelsActive(true);
 	bRemoveWhenDocumentHidden = false;
 	if (Canvas.IsValid())
 	{

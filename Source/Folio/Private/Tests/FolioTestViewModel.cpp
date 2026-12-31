@@ -2,6 +2,14 @@
 
 #if WITH_EDITORONLY_DATA
 
+#include "FolioObjectModel.h"
+
+void UFolioTestViewModel::Confirm()
+{
+	++Confirmations;
+	bConfirmedDuringDispatch = FFolioObjectModel::IsDispatching();
+}
+
 // The trailing semicolon is not optional: the macro closes an array initialiser, not a statement.
 UE_FIELD_NOTIFICATION_IMPLEMENT_CLASS_DESCRIPTOR_TwoFields(UFolioTestViewModel, Score, PlayerName);
 
