@@ -66,7 +66,12 @@ public:
 	 * place the pairing is ever written down. The editor's schema export reads it.
 	 */
 	const TMap<FString, TWeakObjectPtr<UClass>>& GetBoundViewModels() const { return BoundViewModels; }
-	void RecordViewModel(const FString& ModelName, UClass* Class) { BoundViewModels.Add(ModelName, Class); }
+	void RecordViewModel(const FString& ModelName, UClass* Class, const bool bControlled = false)
+	{
+		BoundViewModels.Add(ModelName, Class);
+		ControlledModels.Add(ModelName, bControlled);
+	}
+	bool IsViewModelControlled(const FString& ModelName) const { return ControlledModels.FindRef(ModelName); }
 #endif
 
 	/**
@@ -207,6 +212,7 @@ private:
 	FString FontCacheDir;
 #if WITH_EDITOR
 	TMap<FString, TWeakObjectPtr<UClass>> BoundViewModels;
+	TMap<FString, bool> ControlledModels;
 #endif
 	bool bRmlInitialised = false;
 };

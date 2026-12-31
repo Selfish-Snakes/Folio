@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import {
 	addCommand, addField, createSchema, dataStore, ModelState, removeField, setCommand, setFieldType, setMockValue, setSample, updateSchema,
 } from '../data/models';
-import { Field, FIELD_TYPES, FieldType, Schema } from '../data/schema';
+import { commandParameters, Field, FIELD_TYPES, FieldType, Schema } from '../data/schema';
 import { showPanel } from '../dock';
 import { basename } from '../paths';
 import { openFile, store } from '../session';
@@ -118,7 +118,9 @@ function Commands({ model }: { model: ModelState }) {
 			{names.map((name) => (
 				<div key={name} className="data-field-head">
 					<span className="data-name">{name}</span>
-					{name in declared ? (
+					{model.schema?.restricted ? (
+						<span className="data-value">{commandParameters(model.schema, name)?.join(', ') ?? 'Not permitted'}</span>
+					) : Object.hasOwn(declared, name) ? (
 						<>
 							<div className="data-value">
 								<Text
@@ -193,9 +195,9 @@ function Model({ model }: { model: ModelState }) {
 
 			{!!errors.length && (
 				<>
-					<h4>Not in the model</h4>
-					{errors.map((issue) => (
-						<div key={issue.name + issue.message} className="data-issue">
+					<h4>Binding errors</h4>
+					{errors.map((issue, index) => (
+						<div key={index} className="data-issue">
 							<span>{issue.message}</span>
 							{model.schema?.source !== 'reflected' && !issue.name.includes('.') && !model.use.commands.has(issue.name) && (
 								<button className="link add" onClick={() => addField(model.name, issue.name)}>add</button>

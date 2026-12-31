@@ -251,11 +251,13 @@ public:
 	 *
 	 * Same contract as the screen-space widget: callable before the component is registered, and the
 	 * document's bindings resolve against whatever is bound when it loads.
+	 * A controlled binding accepts only registered commands and refuses property writes.
+	 * Registering the source class or a base class also enforces this policy.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Folio")
 	bool BindViewModel(
 		UPARAM(meta = (GetOptions = "Folio.FolioDocumentPathLibrary.GetModelOptions")) const FString& ModelName,
-		UObject* Source, bool bPollEveryFrame = true);
+		UObject* Source, bool bPollEveryFrame = true, bool bControlled = false);
 
 	/** Release this assignment. Preview samples cannot take its place. */
 	UFUNCTION(BlueprintCallable, Category = "Folio")

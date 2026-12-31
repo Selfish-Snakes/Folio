@@ -620,7 +620,7 @@ bool FFolioDocumentHost::HasObjectModel(const FString& ModelName) const
 }
 
 bool FFolioDocumentHost::BindObjectModel(const FString& ModelName, UObject* Source,
-	const bool bPollEveryFrame)
+	const bool bPollEveryFrame, const bool bControlled)
 {
 	FOLIO_RML_SCOPE();
 	if (!Context || ModelName.IsEmpty() || ModelName == UTF8_TO_TCHAR(Folio::InputModel::Name()))
@@ -639,7 +639,7 @@ bool FFolioDocumentHost::BindObjectModel(const FString& ModelName, UObject* Sour
 			return false;
 		}
 		if (PendingChanges.IsEmpty() && Model->GetModelName().Equals(ModelName, ESearchCase::CaseSensitive)
-			&& ::IsValid(Source) && Model->Matches(Source, bPollEveryFrame))
+			&& ::IsValid(Source) && Model->Matches(Source, bPollEveryFrame, bControlled))
 		{
 			return true;
 		}
@@ -664,7 +664,7 @@ bool FFolioDocumentHost::BindObjectModel(const FString& ModelName, UObject* Sour
 	{
 		return false;
 	}
-	const FModelChange Change{ .Name = ModelName, .Source = bValid ? Source : nullptr, .bPollEveryFrame = bPollEveryFrame };
+	const FModelChange Change{ .Name = ModelName, .Source = bValid ? Source : nullptr, .bPollEveryFrame = bPollEveryFrame, .bControlled = bControlled };
 	if (FModelChange* Pending = PendingChanges.FindByPredicate([&](const auto& Item) { return Item.Name == ModelName; }))
 	{
 		if (Collides(Pending->Name))
@@ -739,7 +739,7 @@ bool FFolioDocumentHost::ApplyModelChanges()
 		if (UObject* Source = Change.Source.Get())
 		{
 			auto Model = MakeUnique<FFolioObjectModel>();
-			if (Model->Mount(Context, Name, Source, Change.bPollEveryFrame))
+			if (Model->Mount(Context, Name, Source, Change.bPollEveryFrame, Change.bControlled))
 			{
 				Model->SetActive(false);
 				ObjectModels.Add(MoveTemp(Model));

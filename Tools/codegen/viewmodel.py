@@ -204,6 +204,9 @@ def schema_parameter(declaration: str, problems: list[str], command: str) -> str
         problems.append(f"command '{command}' has parameter '{declaration}', which is not 'type Name'.")
         return declaration
     kind, name = parts
+    # A bare enum parameter carries its symbolic token. Named C++ types pass through unchanged.
+    if kind == "enum":
+        kind = "string"
     return f"{SCHEMA_TYPES[kind][1] if kind in SCHEMA_TYPES else kind} {name}"
 
 

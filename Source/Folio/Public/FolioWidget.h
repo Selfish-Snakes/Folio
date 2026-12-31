@@ -169,11 +169,13 @@ public:
 	 * document resolves its bindings when it loads, so this is the one call that must happen first -
 	 * the widget defers loading until its bindings are in, and rebuilds the document if one is
 	 * already up, replacing any mock of the same name.
+	 * A controlled binding accepts only registered commands and refuses property writes.
+	 * Registering the source class or a base class also enforces this policy.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Folio")
 	FOLIO_API bool BindViewModel(
 		UPARAM(meta = (GetOptions = "Folio.FolioDocumentPathLibrary.GetModelOptions")) const FString& ModelName,
-		UObject* Source, bool bPollEveryFrame = true);
+		UObject* Source, bool bPollEveryFrame = true, bool bControlled = false);
 
 	/** Release this assignment. Preview samples cannot take its place. */
 	UFUNCTION(BlueprintCallable, Category = "Folio")

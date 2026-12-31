@@ -3,6 +3,7 @@
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITORONLY_DATA
 
 #include "FolioAsyncUpdate.h"
+#include "FolioCommandPolicy.h"
 #include "FolioModule.h"
 #include "FolioObjectModel.h"
 #include "FolioTestViewModel.h"
@@ -15,6 +16,7 @@
 #include <RmlUi/Core/Core.h>
 #include <RmlUi/Core/Element.h>
 #include <RmlUi/Core/ElementDocument.h>
+#include <RmlUi/Core/Input.h>
 
 namespace
 {
@@ -44,20 +46,28 @@ namespace
 		Rml::Context* Context = nullptr;
 	};
 
+	struct FScopedRangePolicy
+	{
+		const bool bRegistered = FFolioCommandPolicy::Register(UFolioRangeTestModel::StaticClass(),
+			{{ GET_FUNCTION_NAME_CHECKED(UFolioRangeTestModel, RequestLevel), {} }});
+
+		~FScopedRangePolicy() { FFolioCommandPolicy::Unregister(UFolioRangeTestModel::StaticClass()); }
+	};
+
 	struct FModelClick
 	{
 		FFolioObjectModel Model;
 		FScopedContext Scope{"FolioTest.ModelClick"};
 		Rml::Element* Button = nullptr;
 
-		bool Open(UFolioTestViewModel* Source)
+		bool Open(UFolioTestViewModel* Source, const Rml::String& Expression = "Score = 7; Confirm()", bool bControlled = false)
 		{
-			if (!Model.Mount(Scope.Context, TEXT("profile"), Source, false))
+			if (!Model.Mount(Scope.Context, TEXT("profile"), Source, false, bControlled))
 			{
 				return false;
 			}
 			Rml::ElementDocument* Document = Scope.Context->LoadDocumentFromMemory(
-				"<rml><body data-model=\"profile\"><button id=\"apply\" data-event-click=\"Score = 7; Confirm()\">Apply</button></body></rml>");
+				"<rml><body data-model=\"profile\"><button id=\"apply\" data-event-click=\"" + Expression + "\">Apply</button></body></rml>");
 			if (!Document)
 			{
 				return false;
@@ -99,6 +109,254 @@ namespace
 			return true;
 		});
 	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFolioControlledRangeTest, "Folio.ViewModel.ControlledRangeRestoresAuthoritativeValue",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFolioControlledRangeTest::RunTest(const FString&)
+{
+	const FScopedRangePolicy Policy;
+	if (!TestTrue(TEXT("[Setup] Register the range request"), Policy.bRegistered))
+	{
+		return false;
+	}
+	const TStrongObjectPtr Source(NewObject<UFolioRangeTestModel>());
+	Source->SetScore(20);
+	FFolioObjectModel Model;
+	FScopedContext Scope("FolioTest.Range");
+	if (!TestTrue(TEXT("[Setup] Mount without polling"), Model.Mount(Scope.Context, TEXT("profile"), Source.Get(), false)))
+	{
+		return false;
+	}
+	Rml::ElementDocument* Document = Scope.Context->LoadDocumentFromMemory(
+		"<rml><body data-model=\"profile\"><input id=\"level\" type=\"range\" min=\"0\" max=\"100\" step=\"1\" "
+		"data-attr-value=\"Score\" data-event-change=\"RequestLevel(ev.value)\"/>"
+		"<input id=\"fine\" type=\"range\" min=\"0\" max=\"1\" step=\"0.1\" "
+		"data-attr-value=\"FineLevel\" data-event-change=\"RequestLevel(ev.value)\"/>"
+		"<input id=\"invalid\" type=\"range\" min=\"0\" max=\"1\" step=\"0.1\" "
+		"data-attr-value=\"FineLevel\" data-event-change=\"RequestLevel('bad')\"/></body></rml>");
+	if (!TestNotNull(TEXT("[Setup] Load the slider"), Document))
+	{
+		return false;
+	}
+	Document->Show();
+	Scope.Context->Update();
+	Rml::Element* Level = Document->GetElementById("level");
+	if (!TestTrue(TEXT("[Setup] Focus the slider"), Level && Level->Focus()))
+	{
+		return false;
+	}
+	const auto Key = [&](Rml::Input::KeyIdentifier Id)
+	{
+		Scope.Context->ProcessKeyDown(Id, 0);
+		Scope.Context->ProcessKeyUp(Id, 0);
+	};
+	const auto Presented = [&]
+	{
+		Model.Tick();
+		Scope.Context->Update();
+		return Level->GetAttribute("value", -1.f);
+	};
+	TestEqual(TEXT("[Load] The initial value is visible"), Presented(), 20.f);
+	TestEqual(TEXT("[Load] No edit during load"), Source->Requests.Num(), 0);
+	Source->SetScore(30);
+	TestEqual(TEXT("[Owner] The displayed value follows a notification"), Presented(), 30.f);
+	TestEqual(TEXT("[Owner] No edit during refresh"), Source->Requests.Num(), 0);
+
+	Source->OnRequest = [&](float Proposed) { Source->SetScore(FMath::RoundToInt(Proposed)); };
+	Key(Rml::Input::KI_RIGHT);
+	TestEqual(TEXT("[Accept] Show the accepted value"), Presented(), 31.f);
+	TestEqual(TEXT("[Accept] One edit"), Source->Requests.Num(), 1);
+	Source->OnRequest = [&](float) { Source->SetScore(25); };
+	Key(Rml::Input::KI_RIGHT);
+	TestEqual(TEXT("[Clamp] Show the adjusted value"), Presented(), 25.f);
+	TestEqual(TEXT("[Clamp] No feedback from the adjustment"), Source->Requests.Num(), 2);
+
+	Source->OnRequest = nullptr;
+	Key(Rml::Input::KI_RIGHT);
+	TestEqual(TEXT("[Reject] Restore without a notification"), Presented(), 25.f);
+	Key(Rml::Input::KI_RIGHT);
+	TestEqual(TEXT("[Retry] Restore without losing focus"), Presented(), 25.f);
+	TestTrue(TEXT("[Retry] Both edits request exactly the same change"),
+		Source->Requests == TArray<float>{31.f, 32.f, 26.f, 26.f});
+	TestTrue(TEXT("[Retry] The same input retains focus"), Scope.Context->GetFocusElement() == Level);
+	TestFalse(TEXT("[Idle] The restoration has settled"), Model.Tick());
+
+	Key(Rml::Input::KI_RIGHT);
+	Key(Rml::Input::KI_LEFT);
+	TestEqual(TEXT("[Reverse] Keep both genuine edits before a refresh"), Source->Requests.Num(), 6);
+	TestEqual(TEXT("[Reverse] Return to the authoritative value"), Presented(), 25.f);
+
+	Rml::Element* Fine = Document->GetElementById("fine");
+	Rml::Element* Invalid = Document->GetElementById("invalid");
+	if (!TestTrue(TEXT("[Fraction] Focus the fractional slider"), Fine && Invalid && Fine->Focus()))
+	{
+		return false;
+	}
+	Key(Rml::Input::KI_LEFT);
+	Presented();
+	if (!TestEqual(TEXT("[Fraction] One edit, with no request on restoration"), Source->Requests.Num(), 7))
+	{
+		return false;
+	}
+	TestEqual(TEXT("[Fraction] The requested value retains its fraction"), Source->Requests.Last(), 0.8f);
+	TestEqual(TEXT("[Fraction] Restore the fractional value"), Fine->GetAttribute("value", -1.f), 0.9f);
+	TestTrue(TEXT("[Invalid] Focus the malformed control"), Invalid->Focus());
+	Key(Rml::Input::KI_LEFT);
+	TestEqual(TEXT("[Invalid] An actual edit happened"), Invalid->GetAttribute("value", -1.f), 0.8f);
+	Presented();
+	TestEqual(TEXT("[Invalid] Restore even on failed argument validation"), Invalid->GetAttribute("value", -1.f), 0.9f);
+	TestEqual(TEXT("[Invalid] No callback"), Source->Requests.Num(), 7);
+
+	TestTrue(TEXT("[Close] Return to the original input"), Level->Focus());
+	Source->OnRequest = [&](float)
+	{
+		TestTrue(TEXT("[Close] The host can detect reentrant delivery"), FFolioObjectModel::IsDispatching());
+		Model.SetActive(false);
+		Document->Close();
+	};
+	Key(Rml::Input::KI_RIGHT);
+	Source->OnRequest = nullptr;
+	Model.Tick();
+	Scope.Context->Update();
+	Key(Rml::Input::KI_RIGHT);
+	TestEqual(TEXT("[Close] The last request closed the document exactly once"), Source->Requests.Num(), 8);
+	TestEqual(TEXT("[Close] No document left"), Scope.Context->GetNumDocuments(), 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFolioDeniedRangeTest, "Folio.ViewModel.ControlledRangeRestoresDeniedSubclassEdit",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFolioDeniedRangeTest::RunTest(const FString&)
+{
+	const FScopedRangePolicy Policy;
+	const TStrongObjectPtr Child(NewObject<UFolioUnregisteredRangeTestModel>());
+	const TStrongObjectPtr Other(NewObject<UFolioRangeTestModel>());
+	Child->SetScore(20);
+	Other->SetScore(60);
+	FFolioObjectModel ChildModel;
+	FFolioObjectModel OtherModel;
+	FScopedContext Scope("FolioTest.DeniedRange");
+	if (!TestTrue(TEXT("[Setup] Mount two models with the same field"), Policy.bRegistered
+		&& ChildModel.Mount(Scope.Context, TEXT("child"), Child.Get(), false)
+		&& OtherModel.Mount(Scope.Context, TEXT("other"), Other.Get(), false)))
+	{
+		return false;
+	}
+	AddExpectedMessage(TEXT("Failed to execute event callback"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, -1);
+	Rml::ElementDocument* Document = Scope.Context->LoadDocumentFromMemory(
+		"<rml><body><div data-model=\"child\"><input id=\"level\" type=\"range\" data-attr-value=\"Score\" "
+		"data-event-change=\"RequestLevel(ev.value)\"/></div><div data-model=\"other\">{{ Score }}</div></body></rml>");
+	if (!TestNotNull(TEXT("[Setup] Load the controls"), Document))
+	{
+		return false;
+	}
+	Document->Show();
+	Scope.Context->Update();
+	Rml::Element* Level = Document->GetElementById("level");
+	if (!TestTrue(TEXT("[Setup] Focus the restricted slider"), Level && Level->Focus()))
+	{
+		return false;
+	}
+	Scope.Context->ProcessKeyDown(Rml::Input::KI_RIGHT, 0);
+	Scope.Context->ProcessKeyUp(Rml::Input::KI_RIGHT, 0);
+	TestEqual(TEXT("[Edit] The thumb moved"), Level->GetAttribute("value", -1.f), 21.f);
+	TestTrue(TEXT("[Deny] Neither model receives a request"), Child->Requests.IsEmpty() && Other->Requests.IsEmpty());
+	TestFalse(TEXT("[Isolation] The other model stays clean"), OtherModel.Tick());
+	TestTrue(TEXT("[Restore] The edited field wakes the document"), ChildModel.Tick());
+	Scope.Context->Update();
+	TestEqual(TEXT("[Restore] Roll back even though no method was bound"), Level->GetAttribute("value", -1.f), 20.f);
+	TestTrue(TEXT("[Restore] Keep the same input focused"), Scope.Context->GetFocusElement() == Level);
+	TestFalse(TEXT("[Idle] Restoration did not feed back"), ChildModel.Tick());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFolioControlledAdmissionTest, "Folio.ViewModel.ControlledBindingsDenyImplicitAccess",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFolioControlledAdmissionTest::RunTest(const FString&)
+{
+	const FScopedRangePolicy Policy;
+	if (!TestTrue(TEXT("[Setup] Register the range request"), Policy.bRegistered))
+	{
+		return false;
+	}
+	const TStrongObjectPtr Unlisted(NewObject<UFolioTestViewModel>());
+	const TStrongObjectPtr Child(NewObject<UFolioUnregisteredRangeTestModel>());
+	const TStrongObjectPtr Source(NewObject<UFolioRangeTestModel>());
+	AddExpectedMessage(TEXT("Failed to execute event callback"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, -1);
+	AddExpectedMessage(TEXT("Could not assign to variable"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, -1);
+	const auto TryClick = [&](UFolioTestViewModel* Object, const char* Expression, bool bExplicit)
+	{
+		FModelClick View;
+		if (!TestTrue(TEXT("[Setup] Mount the button"), View.Open(Object, Expression, bExplicit)))
+		{
+			return;
+		}
+		TestTrue(TEXT("[Policy] The mount is controlled"), View.Model.Matches(Object, false, true));
+		TestEqual(TEXT("[Identity] Registration also protects implicit mounts"),
+			View.Model.Matches(Object, false, false), Object != Unlisted.Get());
+		View.Button->Click();
+	};
+	TryClick(Unlisted.Get(), "Confirm()", true);
+	TryClick(Unlisted.Get(), "Score = 7", true);
+	TestEqual(TEXT("[Missing] No commands"), Unlisted->Confirmations, 0);
+	TestEqual(TEXT("[Missing] No writes"), Unlisted->Score, 0);
+	TryClick(Child.Get(), "RequestLevel(8)", false);
+	TryClick(Child.Get(), "Score = 9", false);
+	TestTrue(TEXT("[Child] No inherited commands"), Child->Requests.IsEmpty());
+	TestEqual(TEXT("[Child] No writes"), Child->Score, 0);
+	TryClick(Source.Get(), "Confirm()", false);
+	TryClick(Source.Get(), "Score = 10", false);
+	TryClick(Source.Get(), "RequestLevel('bad')", false);
+	TryClick(Source.Get(), "RequestLevel(12.5)", false);
+	TestEqual(TEXT("[Registered] No undeclared commands"), Source->Confirmations, 0);
+	TestEqual(TEXT("[Registered] No raw writes"), Source->Score, 0);
+	TestTrue(TEXT("[Registered] Only the typed request runs"), Source->Requests == TArray<float>{12.5f});
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFolioControlledDeliveryTest, "Folio.ViewModel.ControlledActionsStayRetiredAfterRebinding",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFolioControlledDeliveryTest::RunTest(const FString&)
+{
+	const auto Policy = MakeShared<FScopedRangePolicy>();
+	const TStrongObjectPtr First(NewObject<UFolioRangeTestModel>());
+	const TStrongObjectPtr Second(NewObject<UFolioRangeTestModel>());
+	const Rml::String Edit = "RequestLevel(7.5); Score = 7";
+	AddExpectedMessage(TEXT("Could not assign to variable"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, -1);
+	TSharedPtr<FModelClick> View = MakeShared<FModelClick>();
+	if (!TestTrue(TEXT("[Setup] The controlled binding mounts"), Policy->bRegistered && View->Open(First.Get(), Edit)))
+	{
+		return false;
+	}
+	const auto Drained = View->QueueClick();
+	View.Reset();
+	{
+		FModelClick Replacement;
+		if (!TestTrue(TEXT("[Replace] Mount another source"), Replacement.Open(Second.Get(), Edit)))
+		{
+			return false;
+		}
+	}
+	View = MakeShared<FModelClick>();
+	if (!TestTrue(TEXT("[Restore] Rebind the first source"), View->Open(First.Get(), Edit)))
+	{
+		return false;
+	}
+	AddCommand(AfterModelQueue(*this, Drained, [this, Policy, View, First, Second]
+	{
+		TestTrue(TEXT("[Restore] The permission still exists"), Policy->bRegistered);
+		TestTrue(TEXT("[Restore] The retired request reached neither source"), First->Requests.IsEmpty() && Second->Requests.IsEmpty());
+		TestTrue(TEXT("[Restore] The retired write reached neither source"), First->Score == 0 && Second->Score == 0);
+		View->Button->Click();
+		TestTrue(TEXT("[Fresh] A fresh request succeeds"), First->Requests == TArray<float>{7.5f});
+		TestEqual(TEXT("[Fresh] The following raw write still fails"), First->Score, 0);
+	}));
+	return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFolioNotifiedModelTest, "Folio.ViewModel.Notification",

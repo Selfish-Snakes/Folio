@@ -3,6 +3,8 @@
 #include "FolioCore/FolioRamp.h"
 
 #include "FolioAsyncUpdate.h"
+#include "FolioCommandPolicy.h"
+#include "FolioControlledInvocation.h"
 #include "FolioModule.h"
 #include "FolioThreading.h"
 
@@ -12,6 +14,10 @@
 #include "UObject/TextProperty.h"
 
 #include <RmlUi/Core/Context.h>
+#include <RmlUi/Core/Element.h>
+#include <RmlUi/Core/Event.h>
+#include <RmlUi/Core/EventListener.h>
+#include <RmlUi/Core/Math.h>
 #include <RmlUi/Core/StringUtilities.h>
 
 namespace
@@ -687,13 +693,20 @@ FFolioObjectModel::FFolioObjectModel()
 
 FFolioObjectModel::~FFolioObjectModel()
 {
+	FOLIO_RML_SCOPE();
 	SetActive(false);
+	if (EventRoot)
+	{
+		EventRoot->RemoveEventListener(Rml::EventId::Change, this, true);
+	}
+	EventRoot.reset();
 	Unsubscribe();
 }
 
-bool FFolioObjectModel::Matches(UObject* InSource, const bool bPollEveryFrame) const
+bool FFolioObjectModel::Matches(UObject* InSource, const bool bPollEveryFrame, const bool bControlled) const
 {
-	return InSource && Source.Get() == InSource && bRequestedPolling == bPollEveryFrame;
+	return InSource && Source.Get() == InSource && bRequestedPolling == bPollEveryFrame
+		&& bRestricted == (bControlled || FFolioCommandPolicy::IsControlled(InSource->GetClass()));
 }
 
 void FFolioObjectModel::SetActive(const bool bActive)
@@ -712,7 +725,7 @@ bool FFolioObjectModel::IsDispatching()
 }
 
 bool FFolioObjectModel::Mount(Rml::Context* Context, const FString& InModelName, UObject* InSource,
-	const bool bPollEveryFrame)
+	const bool bPollEveryFrame, const bool bControlled)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(FolioObjectModel::Mount);
 
@@ -733,9 +746,10 @@ bool FFolioObjectModel::Mount(Rml::Context* Context, const FString& InModelName,
 	Source = InSource;
 	ModelName = InModelName;
 	bRequestedPolling = bPollEveryFrame;
+	bRestricted = bControlled || FFolioCommandPolicy::IsControlled(InSource->GetClass());
 
 #if WITH_EDITOR
-	FFolioModule::Get().RecordViewModel(InModelName, InSource->GetClass());
+	FFolioModule::Get().RecordViewModel(InModelName, InSource->GetClass(), bRestricted);
 #endif
 
 	INotifyFieldValueChanged* Notifier = Cast<INotifyFieldValueChanged>(InSource);
@@ -773,7 +787,7 @@ bool FFolioObjectModel::Mount(Rml::Context* Context, const FString& InModelName,
 
 		// BlueprintReadOnly and EditConst are the author saying this is published for display. A
 		// markup write to one is refused rather than half-applied.
-		Field->bWritable = !Property->HasAnyPropertyFlags(CPF_BlueprintReadOnly | CPF_EditConst);
+		Field->bWritable = !bRestricted && !Property->HasAnyPropertyFlags(CPF_BlueprintReadOnly | CPF_EditConst);
 
 		if (const FStructProperty* Struct = CastField<FStructProperty>(Property))
 		{
@@ -802,7 +816,8 @@ bool FFolioObjectModel::Mount(Rml::Context* Context, const FString& InModelName,
 	for (TFieldIterator<UFunction> It(InSource->GetClass()); It; ++It)
 	{
 		UFunction* Function = *It;
-		if (!Function->HasAnyFunctionFlags(FUNC_BlueprintCallable))
+		if (!Function->HasAnyFunctionFlags(FUNC_BlueprintCallable)
+			|| (bRestricted && !FFolioCommandPolicy::Find(InSource->GetClass(), Function->GetFName())))
 		{
 			continue;
 		}
@@ -821,6 +836,12 @@ bool FFolioObjectModel::Mount(Rml::Context* Context, const FString& InModelName,
 	}
 
 	Handle = Constructor.GetModelHandle();
+	if (bRestricted)
+	{
+		// Observe edits before the control tries its callback. A denied command has no callback.
+		EventRoot = Context->GetRootElement()->GetObserverPtr();
+		EventRoot->AddEventListener(Rml::EventId::Change, this, true);
+	}
 
 	// Notification per field where the source supports it. A view model that reports its own changes
 	// is the reason to use one, and it makes the per-frame sweep unnecessary.
@@ -922,6 +943,57 @@ bool FFolioObjectModel::BindArray(Rml::DataModelConstructor& Constructor, FArray
 	return true;
 }
 
+namespace
+{
+	// A range emits change for both directions. SetAttribute installs a programmatic value before
+	// the event. A real slider edit emits the proposed value before overwriting the old attribute.
+	bool IsProgrammaticRangeChange(const Rml::Event& Event)
+	{
+		const Rml::Element* Input = Event.GetTargetElement();
+		if (!Input || Event.GetId() != Rml::EventId::Change || Input->GetAttribute("type", Rml::String()) != "range")
+		{
+			return false;
+		}
+		const float Proposed = Event.GetParameter("value", 0.f);
+		const float Current = Input->GetAttribute("value", 0.f);
+		// WidgetSlider snaps to a step before dispatch. Even 9 * 0.1f differs from 0.9f.
+		const float Min = Input->GetAttribute("min", 0.f);
+		const float Max = Input->GetAttribute("max", 100.f);
+		const float Step = Input->GetAttribute("step", 1.f);
+		const float Snapped = Step == 0.f ? Current : Min + Rml::Math::Round((Current - Min) / Step) * Step;
+		return Proposed == Current || Proposed == FMath::Clamp(Snapped, FMath::Min(Min, Max), FMath::Max(Min, Max));
+	}
+}
+
+void FFolioObjectModel::ProcessEvent(Rml::Event& Event)
+{
+	const Rml::Element* Input = Event.GetTargetElement();
+	const auto* Binding = Input ? Input->GetAttribute("data-attr-value") : nullptr;
+	if (!Binding || !Input->GetDataModel())
+	{
+		return;
+	}
+
+	// Each model owns a distinct scalar definition. Match the actual binding even when another
+	// model in the same context publishes an identically named property.
+	const Rml::String Name = Rml::StringUtilities::StripWhitespace(Binding->Get<Rml::String>());
+	const auto& Variables = Rml::Detail::DataModelConstructorAccessor::GetAllVariables(Rml::DataModelConstructor(Input->GetDataModel()));
+	const auto It = Variables.find(Name);
+	if (It == Variables.end() || Rml::Detail::DataVariableAccessor::GetDefinition(It->second) != &Definitions->Bound
+		|| IsProgrammaticRangeChange(Event))
+	{
+		return;
+	}
+	for (const auto& Field : Fields)
+	{
+		if (Field->Name == Name)
+		{
+			Field->bEdited = true;
+			break;
+		}
+	}
+}
+
 bool FFolioObjectModel::BindCommand(Rml::DataModelConstructor& Constructor, UFunction* Function)
 {
 	if (Function->GetReturnProperty() != nullptr)
@@ -933,7 +1005,8 @@ bool FFolioObjectModel::BindCommand(Rml::DataModelConstructor& Constructor, UFun
 
 	for (TFieldIterator<FProperty> It(Function); It && It->HasAnyPropertyFlags(CPF_Parm); ++It)
 	{
-		if (!IsCallableParameter(**It))
+		// The compiled policy already checked its own parameter types, including symbolic enums.
+		if (!bRestricted && !IsCallableParameter(**It))
 		{
 			return false;
 		}
@@ -944,15 +1017,16 @@ bool FFolioObjectModel::BindCommand(Rml::DataModelConstructor& Constructor, UFun
 	const TWeakObjectPtr<UFunction> Weak(Function);
 
 	if (!Constructor.BindEventCallback(Folio::ToRmlString(Function->GetName()),
-		[State = Delivery, Object = Source, Weak](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& Arguments)
+		[State = Delivery, Object = Source, Weak, bControlled = bRestricted](
+			Rml::DataModelHandle, Rml::Event& Event, const Rml::VariantList& Arguments)
 		{
-			if (!State->bActive)
+			if (!State->bActive || (bControlled && IsProgrammaticRangeChange(Event)))
 			{
 				return;
 			}
 			// An event the update raises, such as transitionend, arrives on the worker when documents
 			// update there, and game code only runs on the game thread.
-			Folio::Async::RunOnGameThread([State, Generation = State->Generation, Object, Weak, Arguments,
+			Folio::Async::RunOnGameThread([State, Generation = State->Generation, Object, Weak, Arguments, bControlled,
 				bSynchronous = IsInGameThread()]
 			{
 				if (!State->CanDeliver(Generation))
@@ -962,7 +1036,14 @@ bool FFolioObjectModel::BindCommand(Rml::DataModelConstructor& Constructor, UFun
 				if (UFunction* Target = Weak.Get())
 				{
 					TGuardValue<bool> Guard(bDispatchingFolioModel, bSynchronous);
-					Invoke(Object.Get(), Target, Arguments);
+					if (bControlled)
+					{
+						Folio::InvokeControlled(Object.Get(), Target, Arguments);
+					}
+					else
+					{
+						Invoke(Object.Get(), Target, Arguments);
+					}
 				}
 			});
 		}))
@@ -1018,14 +1099,15 @@ bool FFolioObjectModel::Tick()
 	bool bWasNotified = false;
 	for (TUniquePtr<FField>& Field : Fields)
 	{
-		if (Field->bPending)
+		if (Field->bPending || Field->bEdited)
 		{
 			Field->bPending = false;
-			if (Refresh(*Field) && Handle)
+			if ((Refresh(*Field) || Field->bEdited) && Handle)
 			{
 				Handle.DirtyVariable(Field->Name);
 				bWasNotified = true;
 			}
+			Field->bEdited = false;
 		}
 	}
 
@@ -1134,6 +1216,11 @@ bool FFolioObjectModel::RefreshAndDirty(FArrayField& Field)
 
 bool FFolioObjectModel::Write(FField& Field, const Rml::Variant& Value)
 {
+	if (bRestricted)
+	{
+		Field.bEdited = true;
+		return false;
+	}
 	if (!Delivery->bActive)
 	{
 		// Returning false reports an invalid data expression for an intentionally cancelled input.

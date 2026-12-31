@@ -160,9 +160,9 @@ void UFolioWidget::LoadDocument(const FString& InDocumentPath)
 	}
 }
 
-bool UFolioWidget::BindViewModel(const FString& ModelName, UObject* Source, const bool bPollEveryFrame)
+bool UFolioWidget::BindViewModel(const FString& ModelName, UObject* Source, const bool bPollEveryFrame, const bool bControlled)
 {
-	return Bindings.Bind(Canvas.IsValid() ? &Canvas->GetHost() : nullptr, ModelName, Source, bPollEveryFrame);
+	return Bindings.Bind(Canvas.IsValid() ? &Canvas->GetHost() : nullptr, ModelName, Source, bPollEveryFrame, bControlled);
 }
 
 bool UFolioWidget::UnbindViewModel(const FString& ModelName)

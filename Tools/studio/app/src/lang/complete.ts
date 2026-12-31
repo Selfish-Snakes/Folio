@@ -3,7 +3,7 @@
  * can be tested against a string and an offset.
  */
 
-import { Field, Schema } from '../data/schema';
+import { commandParameters, Field, Schema } from '../data/schema';
 import { assetItems, AssetSource } from '../edit/assets';
 import { findRules, Range } from '../edit/rcss';
 import { parseRml } from '../edit/rml';
@@ -98,9 +98,15 @@ function describeField(name: string, field: Field): { detail: string; doc?: stri
 	return { detail: type, doc: lines.join('\n\n') || undefined };
 }
 
-function commandSnippet(name: string, parameters: string[]): string {
+function commandSnippet(name: string, parameters: string[], tokens?: Record<string, string[]>): string {
 	if (!parameters.length) return name;
-	return `${name}(${parameters.map((parameter, index) => `\${${index + 1}:${parameter.split(/\s+/).pop()}}`).join(', ')})`;
+	const args = parameters.map((parameter, index) => {
+		const key = parameter.split(/\s+/).pop()!;
+		const token = tokens?.[key]?.[0];
+		const placeholder = token ? `'${token.replace(/[\\']/g, "\\$&")}'` : key;
+		return `\${${index + 1}:${placeholder.replace(/[\\$}]/g, '\\$&')}}`;
+	});
+	return `${name}(${args.join(', ')})`;
 }
 
 /** Every class a stylesheet's selectors name. */
@@ -212,7 +218,9 @@ function completeExpression(text: string, context: Extract<Context, { kind: 'exp
 			// A command is named only where a statement begins.
 			if (context.source === 'event' && /(^|;)\s*$/.test(text.slice(context.expressionStart, range.from))) {
 				for (const [name, parameters] of Object.entries(schema.commands ?? {})) {
-					items.push({ label: name, kind: 'command', insert: commandSnippet(name, parameters), snippet: true, range, detail: `(${parameters.join(', ')})`, preferred: true });
+					const insert = commandSnippet(name, parameters, schema.enumTokens?.[name]);
+					const detail = `(${commandParameters(schema, name)?.join(', ')})`;
+					items.push({ label: name, kind: 'command', insert, snippet: true, range, detail, preferred: true });
 				}
 			}
 		}
@@ -312,7 +320,7 @@ export function hover(text: string, offset: number, language: 'rml' | 'rcss', so
 			if (!name || !context.scope.model) return null;
 			const schema = sources.schema(context.scope.model);
 			if (!schema) return null;
-			const command = schema.commands?.[name];
+			const command = commandParameters(schema, name);
 			if (command && context.source === 'event' && !context.path.length) return { markdown: `\`${name}(${command.join(', ')})\`\n\nA command on \`${context.scope.model}\`.`, range: context.word };
 			const parent = resolvePath(schema, context.scope.aliases, context.path);
 			let field: Field | undefined;
@@ -363,7 +371,8 @@ export function signature(text: string, offset: number, sources: Sources = NO_SO
 	if (context.kind !== 'expression' || context.source !== 'event' || !context.scope.model) return null;
 	const call = callAt(text, offset, context.expressionStart);
 	if (!call) return null;
-	const parameters = sources.schema(context.scope.model)?.commands?.[call.command];
+	const schema = sources.schema(context.scope.model);
+	const parameters = schema && commandParameters(schema, call.command);
 	if (!parameters) return null;
 	return { label: `${call.command}(${parameters.join(', ')})`, parameters, active: Math.min(call.argument, Math.max(0, parameters.length - 1)) };
 }

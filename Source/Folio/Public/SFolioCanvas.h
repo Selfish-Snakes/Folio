@@ -260,7 +260,7 @@ public:
 	 * which UMVVMViewModelBase does - updates by notification, and one that does not can be polled
 	 * instead. Repeatable with different names, so a screen can bind several sources.
 	 */
-	bool BindObjectModel(const FString& ModelName, UObject* Source, bool bPollEveryFrame = true);
+	bool BindObjectModel(const FString& ModelName, UObject* Source, bool bPollEveryFrame = true, bool bControlled = false);
 
 	/**
 	 * Whether game code has already bound this model name.

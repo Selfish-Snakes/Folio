@@ -31,21 +31,19 @@ namespace Rml
  * model. Sources that do not are polled once a frame instead, which is correct but does work
  * proportional to the number of fields, so it is opt-in.
  *
- * Commands go the other way. Every BlueprintCallable function with no return value and parameters a
- * data expression can supply becomes an event callback, so `data-event-click="Confirm"` reaches game
- * code from markup. That is what makes the Blueprint authoring path work at all, and it is the same
- * mechanism a C++ view model uses.
+ * Unrestricted objects publish compatible BlueprintCallable functions as event callbacks. A controlled
+ * binding publishes only the exact class's registered requests and never writes a property directly.
  */
-class FFolioObjectModel
+class FFolioObjectModel final : private Rml::EventListener
 {
 public:
 	FFolioObjectModel();
-	~FFolioObjectModel();
+	~FFolioObjectModel() override;
 
 	/** Creates the model and binds every property the source exposes. */
-	bool Mount(Rml::Context* Context, const FString& ModelName, UObject* Source, bool bPollEveryFrame);
+	bool Mount(Rml::Context* Context, const FString& ModelName, UObject* Source, bool bPollEveryFrame, bool bControlled = false);
 
-	bool Matches(UObject* InSource, bool bPollEveryFrame) const;
+	bool Matches(UObject* InSource, bool bPollEveryFrame, bool bControlled = false) const;
 
 	/** Cover cancels outstanding interactions without interrupting field notifications. */
 	void SetActive(bool bActive);
@@ -99,6 +97,9 @@ public:
 
 		/** Notified since the last Tick, which is where it is read. */
 		bool bPending = false;
+
+		/** A control edited this field. Reapply the owner's value even if it did not change. */
+		bool bEdited = false;
 
 		/** Whose property this is. RmlUi hands Set the field, and the write needs the object. */
 		FFolioObjectModel* Owner = nullptr;
@@ -184,7 +185,7 @@ private:
 	 */
 	bool BindArray(Rml::DataModelConstructor& Constructor, FArrayProperty& Property);
 
-	/** Calls the function on Object with whatever the expression supplied, defaulting anything it did not. */
+	/** Unrestricted bindings preserve Folio's default arguments and implicit conversions. */
 	static void Invoke(UObject* Object, UFunction* Function, const Rml::VariantList& Arguments);
 
 	/** Reads the property into the mirror. Returns true when the value actually moved. */
@@ -211,9 +212,10 @@ private:
 	bool Write(FField& Field, const Rml::Variant& Value);
 	bool ApplyWrite(FField& Field, const Rml::Variant& Value, bool bDeferred);
 
+	void ProcessEvent(Rml::Event& Event) override;
 	void Unsubscribe();
 
-	// Callbacks can outlive the model. Only this cancellation state survives with them.
+	// Callbacks can outlive the model. Keep no owner, field or element pointers here.
 	struct FDeliveryState
 	{
 		uint64 Generation = 0;
@@ -226,6 +228,7 @@ private:
 	TWeakObjectPtr<UObject> Source;
 	FString ModelName;
 	Rml::DataModelHandle Handle;
+	Rml::ObserverPtr<Rml::Element> EventRoot;
 
 	struct FDefinitions;
 
@@ -235,6 +238,7 @@ private:
 	TUniquePtr<FDefinitions> Definitions;
 
 	int32 Commands = 0;
+	bool bRestricted = false;
 	bool bRequestedPolling = false;
 	bool bPolling = false;
 };

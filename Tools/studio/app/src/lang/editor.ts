@@ -439,7 +439,7 @@ function markEngineDiagnostics() {
 	for (const [model, markers] of byModel) monaco.editor.setModelMarkers(model, 'folio-engine', markers);
 }
 
-/** The schema's complaints about the document on the canvas, on the first place each name is bound. */
+/** Field errors share one diagnostic per name. Each event and write is checked independently. */
 function markSchemaIssues() {
 	const { document } = store.get();
 	for (const model of monaco.editor.getModels()) if (languageOf(model) === 'rml') monaco.editor.setModelMarkers(model, 'folio-schema', []);
@@ -452,11 +452,16 @@ function markSchemaIssues() {
 		for (const issue of state.issues) {
 			// A declared field nothing binds has no place in the markup to point at.
 			if (issue.severity !== 'error') continue;
+			const message = `${issue.message} (${state.name})`;
+			if (issue.range) {
+				markers.push({ ...toRange(model, issue.range.from, issue.range.to), severity: SEVERITY.error, message, source: 'Schema' });
+				continue;
+			}
 			const name = issue.name.includes('.') ? issue.name.slice(issue.name.indexOf('.')) : issue.name;
 			const match = new RegExp(`${name.startsWith('.') ? '\\' : '\\b'}${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).exec(text);
 			if (!match) continue;
 			const from = match.index + (name.startsWith('.') ? 1 : 0);
-			markers.push({ ...toRange(model, from, from + name.replace(/^\./, '').length), severity: SEVERITY.error, message: `${issue.message} (${state.name})`, source: 'Schema' });
+			markers.push({ ...toRange(model, from, from + name.replace(/^\./, '').length), severity: SEVERITY.error, message, source: 'Schema' });
 		}
 	}
 	monaco.editor.setModelMarkers(model, 'folio-schema', markers);

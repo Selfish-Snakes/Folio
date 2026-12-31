@@ -1,5 +1,6 @@
 #include "FolioSchemaExport.h"
 
+#include "FolioCommandPolicy.h"
 #include "FolioDocumentPath.h"
 #include "FolioModule.h"
 
@@ -219,9 +220,87 @@ namespace
 		return Type == TEXT("array") ? Sample->Type == EJson::Array : Sample->Type == EJson::String;
 	}
 
-	TSharedRef<FJsonObject> DescribeClass(const FString& ModelName, const UClass& Class, const FString& UiRoot,
-		const TSharedPtr<FJsonObject>& Previous)
+	void DescribeOrdinaryCommands(const UClass& Class, FJsonObject& Commands)
 	{
+		for (TFieldIterator<UFunction> It(&Class); It; ++It)
+		{
+			const UFunction* Function = *It;
+			// What Folio binds as a command: callable, returning nothing, taking only what a document can pass.
+			if (!Function->HasAnyFunctionFlags(FUNC_BlueprintCallable) || Function->GetReturnProperty()
+				|| Function->GetOwnerClass() == UObject::StaticClass())
+			{
+				continue;
+			}
+
+			TArray<TSharedPtr<FJsonValue>> Parameters;
+			bool bCallable = true;
+			for (TFieldIterator<FProperty> Parameter(Function); Parameter && Parameter->HasAnyPropertyFlags(CPF_Parm); ++Parameter)
+			{
+				const FString Described = DescribeParameter(**Parameter);
+				if (Described.IsEmpty())
+				{
+					bCallable = false;
+					break;
+				}
+				Parameters.Add(MakeShared<FJsonValueString>(Described));
+			}
+
+			if (bCallable)
+			{
+				Commands.SetArrayField(Function->GetName(), Parameters);
+			}
+		}
+	}
+
+	void DescribeControlledCommands(const UClass& Class, FJsonObject& Commands, FJsonObject& Schema)
+	{
+		Schema.SetBoolField(TEXT("restricted"), true);
+		TSharedRef<FJsonObject> Tokens = MakeShared<FJsonObject>();
+		TArray<const FFolioCommand*> Registered;
+		for (const FFolioCommand& Command : FFolioCommandPolicy::GetCommands(&Class))
+		{
+			Registered.Add(&Command);
+		}
+		Registered.Sort([](const FFolioCommand& A, const FFolioCommand& B) { return A.Method.LexicalLess(B.Method); });
+
+		for (const FFolioCommand* Command : Registered)
+		{
+			const FString Method = Command->Method.ToString();
+			TArray<TSharedPtr<FJsonValue>> Parameters;
+			TSharedRef<FJsonObject> EnumParameters = MakeShared<FJsonObject>();
+			for (const FFolioCommandParameter& Parameter : Command->Parameters)
+			{
+				const FString Name = Parameter.Name.ToString();
+				Parameters.Add(MakeShared<FJsonValueString>(Parameter.Type + TEXT(" ") + Name));
+				if (!Parameter.Symbols.IsEmpty())
+				{
+					TArray<FString> Names;
+					Parameter.Symbols.GenerateKeyArray(Names);
+					Names.Sort();
+					TArray<TSharedPtr<FJsonValue>> Values;
+					for (const FString& Symbol : Names)
+					{
+						Values.Add(MakeShared<FJsonValueString>(Symbol));
+					}
+					EnumParameters->SetArrayField(Name, Values);
+				}
+			}
+			Commands.SetArrayField(Method, Parameters);
+			if (!EnumParameters->Values.IsEmpty())
+			{
+				Tokens->SetObjectField(Method, EnumParameters);
+			}
+		}
+		if (!Tokens->Values.IsEmpty())
+		{
+			Schema.SetObjectField(TEXT("enumTokens"), Tokens);
+		}
+	}
+
+	TSharedRef<FJsonObject> DescribeClass(const FString& ModelName, const UClass& Class, const FString& UiRoot,
+		const TSharedPtr<FJsonObject>& Previous, const bool bControlledBinding = false)
+	{
+		const bool bControlled = bControlledBinding || FFolioCommandPolicy::IsControlled(&Class);
 		TSharedRef<FJsonObject> Schema = MakeShared<FJsonObject>();
 		Schema->SetStringField(TEXT("model"), ModelName);
 		Schema->SetStringField(TEXT("class"), Class.GetPrefixCPP() + Class.GetName());
@@ -263,7 +342,7 @@ namespace
 				Field = DescribeScalar(*Property);
 			}
 
-			if (!Property->HasAnyPropertyFlags(CPF_BlueprintReadOnly | CPF_EditConst))
+			if (!bControlled && !Property->HasAnyPropertyFlags(CPF_BlueprintReadOnly | CPF_EditConst))
 			{
 				Field->SetBoolField(TEXT("writable"), true);
 			}
@@ -288,33 +367,13 @@ namespace
 		}
 
 		TSharedRef<FJsonObject> Commands = MakeShared<FJsonObject>();
-		for (TFieldIterator<UFunction> It(&Class); It; ++It)
+		if (bControlled)
 		{
-			const UFunction* Function = *It;
-			// What Folio binds as a command: callable, returning nothing, taking only what a document can pass.
-			if (!Function->HasAnyFunctionFlags(FUNC_BlueprintCallable) || Function->GetReturnProperty()
-				|| Function->GetOwnerClass() == UObject::StaticClass())
-			{
-				continue;
-			}
-
-			TArray<TSharedPtr<FJsonValue>> Parameters;
-			bool bCallable = true;
-			for (TFieldIterator<FProperty> Parameter(Function); Parameter && Parameter->HasAnyPropertyFlags(CPF_Parm); ++Parameter)
-			{
-				const FString Described = DescribeParameter(**Parameter);
-				if (Described.IsEmpty())
-				{
-					bCallable = false;
-					break;
-				}
-				Parameters.Add(MakeShared<FJsonValueString>(Described));
-			}
-
-			if (bCallable)
-			{
-				Commands->SetArrayField(Function->GetName(), Parameters);
-			}
+			DescribeControlledCommands(Class, *Commands, *Schema);
+		}
+		else
+		{
+			DescribeOrdinaryCommands(Class, *Commands);
 		}
 
 		if (Structs->Values.Num() > 0)
@@ -349,21 +408,22 @@ bool FolioSchemaExport::HasBoundViewModels()
 
 void FolioSchemaExport::ExportViewModelSchemas()
 {
-	const FString UiRoot = FFolioModule::Get().GetUiRoot();
+	const FFolioModule& Module = FFolioModule::Get();
+	const FString UiRoot = Module.GetUiRoot();
 	const FString Directory = UiRoot / TEXT("schema");
 	FMessageLog Log(FolioMessageLogName);
 
 	int32 Written = 0;
-	for (const TPair<FString, TWeakObjectPtr<UClass>>& Bound : FFolioModule::Get().GetBoundViewModels())
+	for (const auto& [ModelName, BoundClass] : Module.GetBoundViewModels())
 	{
-		const UClass* Class = Bound.Value.Get();
+		const UClass* Class = BoundClass.Get();
 		if (!Class)
 		{
 			continue;
 		}
 
-		const FString Path = Directory / (Bound.Key + TEXT(".json"));
-		const TSharedRef<FJsonObject> Schema = DescribeClass(Bound.Key, *Class, UiRoot, LoadJson(Path));
+		const FString Path = Directory / (ModelName + TEXT(".json"));
+		const TSharedRef<FJsonObject> Schema = DescribeClass(ModelName, *Class, UiRoot, LoadJson(Path), Module.IsViewModelControlled(ModelName));
 
 		FString Text;
 		const TSharedRef<TJsonWriter<TCHAR, TPrettyJsonPrintPolicy<TCHAR>>> Writer =
@@ -375,7 +435,7 @@ void FolioSchemaExport::ExportViewModelSchemas()
 		{
 			++Written;
 			Log.Info(FText::Format(LOCTEXT("SchemaWritten", "Wrote the '{0}' schema from {1} to {2}."),
-				FText::FromString(Bound.Key), FText::FromString(Class->GetPrefixCPP() + Class->GetName()),
+				FText::FromString(ModelName), FText::FromString(Class->GetPrefixCPP() + Class->GetName()),
 				FText::FromString(Path)));
 		}
 		else
@@ -397,6 +457,57 @@ static FAutoConsoleCommand GFolioExportViewModelSchemas(
 #undef LOCTEXT_NAMESPACE
 
 #if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFolioSchemaControlledCommands, "Folio.Schema.ControlledCommandsMatchRuntime",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFolioSchemaControlledCommands::RunTest(const FString&)
+{
+	UClass* Source = UFolioSchemaTestSource::StaticClass();
+	const FString Root = FPaths::ProjectSavedDir() / TEXT("Automation") / FGuid::NewGuid().ToString();
+	const auto Ordinary = DescribeClass(TEXT("menu"), *Source, Root, nullptr);
+	TestFalse(TEXT("[Ordinary] No restrictions"), Ordinary->HasField(TEXT("restricted")));
+	TestTrue(TEXT("[Ordinary] A mutable property allows writeback"),
+		Ordinary->GetObjectField(TEXT("fields"))->GetObjectField(TEXT("Page"))->HasField(TEXT("writable")));
+	TestTrue(TEXT("[Ordinary] Callable setters are discovered"), Ordinary->GetObjectField(TEXT("commands"))->HasField(TEXT("SetPage")));
+
+	const auto Explicit = DescribeClass(TEXT("menu"), *Source, Root, Ordinary, true);
+	TestTrue(TEXT("[Explicit] Controlled even without a registration"), Explicit->GetBoolField(TEXT("restricted")));
+	TestFalse(TEXT("[Explicit] No callable fallback"), Explicit->HasField(TEXT("commands")));
+	TestFalse(TEXT("[Explicit] No mutable fallback"), Explicit->GetObjectField(TEXT("fields"))->GetObjectField(TEXT("Page"))->HasField(TEXT("writable")));
+
+	FFolioCommandDeclaration Action{GET_FUNCTION_NAME_CHECKED(UFolioSchemaTestSource, Sort), {}};
+	Action.EnumSymbols.Add(TEXT("Order"), {{TEXT("Weight"), 5}, {TEXT("Name"), 2}});
+	ON_SCOPE_EXIT { FFolioCommandPolicy::Unregister(Source); };
+	if (!TestTrue(TEXT("[Setup] Register one typed command"), FFolioCommandPolicy::Register(Source, {Action})))
+	{
+		return false;
+	}
+
+	const auto Schema = DescribeClass(TEXT("menu"), *Source, Root, Ordinary);
+	TestTrue(TEXT("[Restricted] Control flag"), Schema->HasField(TEXT("restricted")) && Schema->GetBoolField(TEXT("restricted")));
+	TestFalse(TEXT("[Restricted] No writeback"), Schema->GetObjectField(TEXT("fields"))->GetObjectField(TEXT("Page"))->HasField(TEXT("writable")));
+	const TSharedPtr<FJsonObject>* Commands = nullptr;
+	const TSharedPtr<FJsonObject>* Tokens = nullptr;
+	if (!TestTrue(TEXT("[Restricted] Commands"), Schema->TryGetObjectField(TEXT("commands"), Commands))
+		|| !TestTrue(TEXT("[Restricted] Symbolic parameters"), Schema->TryGetObjectField(TEXT("enumTokens"), Tokens)))
+	{
+		return false;
+	}
+	TestEqual(TEXT("[Restricted] Only the registered method"), (*Commands)->Values.Num(), 1);
+	TArray<FString> Parameters;
+	TestTrue(TEXT("[Restricted] Typed declaration in call order"),
+		(*Commands)->TryGetStringArrayField(TEXT("Sort"), Parameters) && Parameters == TArray<FString>{TEXT("enum Order"), TEXT("bool bAscending")});
+	TArray<FString> Order;
+	TestTrue(TEXT("[Restricted] Only declared tokens in stable order"),
+		(*Tokens)->GetObjectField(TEXT("Sort"))->TryGetStringArrayField(TEXT("Order"), Order) && Order == TArray<FString>{TEXT("Name"), TEXT("Weight")});
+
+	const auto Child = DescribeClass(TEXT("menu"), *UFolioSchemaTestChild::StaticClass(), Root, Schema);
+	TestTrue(TEXT("[Child] Control is inherited"), Child->HasField(TEXT("restricted")) && Child->GetBoolField(TEXT("restricted")));
+	TestFalse(TEXT("[Child] No inherited commands or stale tokens"), Child->HasField(TEXT("commands")) || Child->HasField(TEXT("enumTokens")));
+	TestFalse(TEXT("[Child] Writeback remains blocked"), Child->GetObjectField(TEXT("fields"))->GetObjectField(TEXT("Page"))->HasField(TEXT("writable")));
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFolioSchemaInheritedDisplay, "Folio.Schema.InheritedDisplayPreservesCompatibleSamples",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

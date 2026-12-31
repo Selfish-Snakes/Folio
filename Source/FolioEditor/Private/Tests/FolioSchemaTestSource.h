@@ -24,8 +24,32 @@ public:
 	float GetFraction() const { return Fraction; }
 };
 
-UCLASS(Abstract, NotBlueprintable, Hidden)
+UENUM(BlueprintType)
+enum class EFolioSchemaTestOrder : uint8
+{
+	None = 0,
+	First = 2,
+	Last = 5
+};
+
+UCLASS(NotBlueprintable, Hidden)
 class UFolioSchemaTestSource : public UFolioSchemaTestBase
+{
+	GENERATED_BODY()
+
+public:
+	UPROPERTY(BlueprintReadWrite, Category = "Folio")
+	int32 Page = 0;
+
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	void SetPage(int32 NewPage) { Page = NewPage; }
+
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	void Sort(EFolioSchemaTestOrder Order, bool bAscending) { Page = bAscending ? 0 : static_cast<int32>(Order); }
+};
+
+UCLASS(NotBlueprintable, Hidden)
+class UFolioSchemaTestChild : public UFolioSchemaTestSource
 {
 	GENERATED_BODY()
 };

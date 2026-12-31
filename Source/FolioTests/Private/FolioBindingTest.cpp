@@ -480,6 +480,36 @@ namespace Folio::BindingTests
 	}
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFolioControlledBinding, "Folio.Host.UnregisteredControlledBindingStaysRestrictedOnRebuild",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FFolioControlledBinding::RunTest(const FString&)
+{
+	using namespace Folio::BindingTests;
+	const TStrongObjectPtr Source(NewObject<UFolioHostTestSource>());
+	Source->SetScore(41);
+	FScreen Screen;
+	Screen.View->BindViewModel(Model, Source.Get(), false, false);
+	Screen.Mount();
+	if (!TestEqual(TEXT("[Setup] The plain model renders"), Width(Screen.Host()), 41))
+	{
+		return false;
+	}
+	Click(Screen);
+	TestEqual(TEXT("[Plain] Automatic command discovery works"), Source->Clicks, 1);
+	Screen.View->BindViewModel(Model, Source.Get(), false, true);
+	TestEqual(TEXT("[Restricted] Switching mode keeps read access"), Width(Screen.Host()), 41);
+	Click(Screen);
+	TestEqual(TEXT("[Restricted] No command permission by default"), Source->Clicks, 1);
+	Screen.Release();
+	Screen.Rebuild();
+	Source->SetScore(82);
+	TestEqual(TEXT("[Rebuild] Notification is still live"), Width(Screen.Host()), 82);
+	Click(Screen);
+	TestEqual(TEXT("[Rebuild] No fallback to plain command discovery"), Source->Clicks, 1);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFolioInheritedDisplay, "Folio.Host.InheritedDisplayNeverInvokesGetter",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

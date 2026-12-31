@@ -470,9 +470,9 @@ void UFolioMarkerDocument::LoadDocument(const FString& InDocumentPath)
 	}
 }
 
-bool UFolioMarkerDocument::BindViewModel(const FString& ModelName, UObject* Source, const bool bPollEveryFrame)
+bool UFolioMarkerDocument::BindViewModel(const FString& ModelName, UObject* Source, const bool bPollEveryFrame, const bool bControlled)
 {
-	return Bindings.Bind(Host.Get(), ModelName, Source, bPollEveryFrame);
+	return Bindings.Bind(Host.Get(), ModelName, Source, bPollEveryFrame, bControlled);
 }
 
 bool UFolioMarkerDocument::UnbindViewModel(const FString& ModelName)

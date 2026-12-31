@@ -69,6 +69,36 @@ private:
 	UE::FieldNotification::FFieldMulticastDelegate Notifications;
 };
 
+/** A control asks for an edit. The owner decides if the published value changes. */
+UCLASS(NotBlueprintable, Hidden)
+class UFolioRangeTestModel : public UFolioTestViewModel
+{
+	GENERATED_BODY()
+
+public:
+	UPROPERTY(BlueprintReadOnly, Category = "Folio")
+	float FineLevel = 0.9f;
+
+	TArray<float> Requests;
+	TFunction<void(float)> OnRequest;
+
+	UFUNCTION(BlueprintCallable, Category = "Folio")
+	void RequestLevel(float Proposed)
+	{
+		Requests.Add(Proposed);
+		if (OnRequest)
+		{
+			OnRequest(Proposed);
+		}
+	}
+};
+
+UCLASS(NotBlueprintable, Hidden)
+class UFolioUnregisteredRangeTestModel : public UFolioRangeTestModel
+{
+	GENERATED_BODY()
+};
+
 /** A struct inside a row, for the test that reaches into one. */
 USTRUCT(BlueprintType)
 struct FFolioTestGlyph

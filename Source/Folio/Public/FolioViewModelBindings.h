@@ -19,6 +19,7 @@ struct FFolioViewModelBinding
 	TObjectPtr<UObject> Source = nullptr;
 
 	bool bPollEveryFrame = true;
+	bool bControlled = false;
 	bool bFailed = false;
 };
 
@@ -28,7 +29,7 @@ struct FFolioViewModelBindings
 {
 	GENERATED_BODY()
 
-	bool Bind(FFolioDocumentHost* Host, const FString& Name, UObject* Source, bool bPollEveryFrame);
+	bool Bind(FFolioDocumentHost* Host, const FString& Name, UObject* Source, bool bPollEveryFrame, bool bControlled = false);
 	bool Unbind(FFolioDocumentHost* Host, const FString& Name);
 	void Clear(FFolioDocumentHost* Host);
 	void Attach(FFolioDocumentHost& Host, UObject* Owner);

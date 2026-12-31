@@ -7,6 +7,7 @@
  */
 
 import { parseRml, RmlElement } from '../edit/rml';
+import type { Range } from '../edit/rcss';
 
 export type FieldType = 'bool' | 'int' | 'float' | 'string' | 'text' | 'name' | 'enum' | 'array';
 export const FIELD_TYPES: FieldType[] = ['bool', 'int', 'float', 'string', 'text', 'name', 'enum', 'array'];
@@ -41,6 +42,16 @@ export interface Schema {
 	fields: Record<string, Field>;
 	/** Each command's parameters, as `type Name`. */
 	commands?: Record<string, string[]>;
+	/** Restricted models accept only registered calls, with no markup writeback. */
+	restricted?: boolean;
+	/** Case-sensitive tokens by command and parameter, without native ordinal values. */
+	enumTokens?: Record<string, Record<string, string[]>>;
+}
+
+interface CommandCall {
+	name: string;
+	args: string[];
+	range: Range;
 }
 
 export interface ModelUse {
@@ -48,14 +59,17 @@ export interface ModelUse {
 	values: Set<string>;
 	/** For each array iterated with `data-for`, the members of a row the markup reads. */
 	members: Map<string, Set<string>>;
-	/** Each command called, with the number of arguments at the call. */
+	/** One arity per name for schema inference. Validation needs every individual call. */
 	commands: Map<string, number>;
+	calls: CommandCall[];
+	writes: { name: string; range: Range }[];
 }
 
 export interface Issue {
 	severity: 'error' | 'warning';
 	name: string;
 	message: string;
+	range?: Range;
 }
 
 /** Names an expression may contain that are not bindings: RmlUi's own, and the transform functions. */
@@ -72,12 +86,45 @@ function pascal(name: string): string {
 }
 
 function decodeEntities(value: string): string {
-	return value.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+	// RmlUi decodes numeric references and four named entities in one pass. &apos; is not one of them.
+	return value.replace(/&(?:lt|gt|quot|amp|#(?:x[\da-fA-F]{1,8}|\d{1,8}));/g, (entity) => {
+		switch (entity) {
+			case '&lt;': return '<';
+			case '&gt;': return '>';
+			case '&quot;': return '"';
+			case '&amp;': return '&';
+		}
+		const code = entity[2] === 'x' ? parseInt(entity.slice(3), 16) : parseInt(entity.slice(2), 10);
+		return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : entity;
+	});
+}
+
+/** Quoted strings and nested expressions can contain either separator. */
+function splitTopLevel(text: string, separator: ',' | ';'): string[] {
+	const parts: string[] = [];
+	let start = 0;
+	let depth = 0;
+	let quote = '';
+	for (let i = 0; i < text.length; i++) {
+		const c = text[i];
+		if (quote) {
+			if (c === '\\') i++;
+			else if (c === quote) quote = '';
+		} else if (c === "'" || c === '"') quote = c;
+		else if (c === '(' || c === '[') depth++;
+		else if (c === ')' || c === ']') depth--;
+		else if (c === separator && depth === 0) {
+			parts.push(text.slice(start, i).trim());
+			start = i + 1;
+		}
+	}
+	parts.push(text.slice(start).trim());
+	return parts;
 }
 
 /** The dotted paths an expression reads, with string literals and calls removed. */
 function paths(expression: string): string[][] {
-	const text = decodeEntities(expression).replace(/'[^']*'|"[^"]*"/g, ' ');
+	const text = expression.replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\b\d+(?:\.\d*)?[eE][+-]?\d+\b/g, ' ');
 	const out: string[][] = [];
 	for (const match of text.matchAll(/[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*/g)) {
 		const before = text.slice(0, match.index).trimEnd();
@@ -113,6 +160,10 @@ function readExpression(expression: string, scope: Scope) {
 	}
 }
 
+function emptyUse(): ModelUse {
+	return { values: new Set(), members: new Map(), commands: new Map(), calls: [], writes: [] };
+}
+
 /** Reads a document's binding surface: every model it names, and what it asks of each. */
 export function extractBindings(text: string): Map<string, ModelUse> {
 	const models = new Map<string, ModelUse>();
@@ -124,13 +175,14 @@ export function extractBindings(text: string): Map<string, ModelUse> {
 
 		const model = attribute('data-model');
 		if (model) {
-			if (!models.has(model)) models.set(model, { values: new Set(), members: new Map(), commands: new Map() });
+			if (!models.has(model)) models.set(model, emptyUse());
 			scope = { use: models.get(model)!, aliases: new Map() };
 		}
 
 		// `data-for="row : Rows"`, `data-for="row, index : Rows"`, or just `data-for="Rows"`, which names the row `it`.
-		const loop = attribute('data-for');
-		if (loop !== undefined && scope.use) {
+		const loopAttribute = attribute('data-for');
+		if (loopAttribute !== undefined && scope.use) {
+			const loop = decodeEntities(loopAttribute);
 			const [left, right] = loop.includes(':') ? loop.split(':') : ['it', loop];
 			const names = left.split(',').map((part) => part.trim()).filter(Boolean);
 			const source = paths(right)[0];
@@ -147,18 +199,26 @@ export function extractBindings(text: string): Map<string, ModelUse> {
 		}
 
 		for (const entry of element.attributes) {
+			const range = { from: entry.valueStart, to: entry.valueEnd };
 			if (EXPRESSION_ATTRIBUTE.test(entry.name)) {
-				readExpression(entry.value, scope);
+				readExpression(decodeEntities(entry.value), scope);
+				if (entry.name === 'data-value' || entry.name === 'data-checked') {
+					scope.use?.writes.push({ name: entry.value.trim(), range });
+				}
 			} else if (entry.name.startsWith('data-event-') && scope.use) {
-				const call = decodeEntities(entry.value).trim();
-				const match = /^([A-Za-z_]\w*)\s*(?:\((.*)\))?$/s.exec(call);
-				if (match) {
-					const inner = (match[2] ?? '').trim();
-					scope.use.commands.set(match[1], inner ? inner.split(',').length : 0);
-					readExpression(inner, scope);
-				} else {
-					// An assignment, such as `bOpen = false`, reads and writes values rather than calling anything.
-					readExpression(call, scope);
+				for (const statement of splitTopLevel(decodeEntities(entry.value), ';')) {
+					const call = /^([A-Za-z_]\w*)\s*(?:\((.*)\))?$/s.exec(statement);
+					if (call) {
+						const inner = (call[2] ?? '').trim();
+						const args = inner ? splitTopLevel(inner, ',') : [];
+						scope.use.commands.set(call[1], args.length);
+						scope.use.calls.push({ name: call[1], args, range });
+						readExpression(inner, scope);
+					} else {
+						const assignment = /^([\w.]+(?:\s*\[[^\]]+\][\w.]*)*)\s*=(?!=)/.exec(statement);
+						if (assignment) scope.use.writes.push({ name: assignment[1], range });
+						readExpression(statement, scope);
+					}
 				}
 			}
 		}
@@ -168,7 +228,7 @@ export function extractBindings(text: string): Map<string, ModelUse> {
 			let from = element.openEnd;
 			for (const child of [...element.children, null]) {
 				const to = child ? child.start : element.closeStart;
-				for (const match of text.slice(from, to).matchAll(/\{\{(.+?)\}\}/gs)) readExpression(match[1], scope);
+				for (const match of text.slice(from, to).matchAll(/\{\{(.+?)\}\}/gs)) readExpression(decodeEntities(match[1]), scope);
 				if (child) from = child.end;
 			}
 		}
@@ -240,12 +300,45 @@ export function mockFromSchema(schema: Schema): Record<string, unknown> {
 	return mock;
 }
 
+/** Keep the stored parameter declarations usable by code generation. Only the UI adds token hints. */
+export function commandParameters(schema: Schema, name: string): string[] | undefined {
+	const declaration = schema.commands?.[name];
+	if (!Array.isArray(declaration)) return undefined;
+	return declaration.map((parameter) => {
+		const tokens = schema.enumTokens?.[name]?.[parameter.split(/\s+/)[1]];
+		return tokens ? `${parameter} (${tokens.map((token) => `'${token}'`).join(' | ')})` : parameter;
+	});
+}
+
+/** Expressions such as event values and row indices are checked against the actual value at dispatch. */
+function acceptsArgument(arg: string, type: string, tokens?: string[]): boolean {
+	while (arg.startsWith('(') && arg.endsWith(')')) arg = arg.slice(1, -1).trim();
+	if (!arg) return false;
+	if (arg === 'true' || arg === 'false') return type === 'bool';
+	// RmlUi starts a numeric factor with a digit or minus. It accepts -.5 but has no exponent syntax.
+	if (/^[+".]|^-?(?:\d+(?:\.\d*)?|\.\d+)[eE]/.test(arg)) return false;
+	if (/^(?:-?\d+(?:\.\d*)?|-\.\d+)$/.test(arg)) {
+		const number = Number(arg);
+		// Native float parameters reject overflow and nonzero doubles that underflow to zero.
+		if (type === 'float') return Math.abs(number) <= 3.4028234663852886e38 && (number === 0 || Math.fround(number) !== 0);
+		return type === 'int' && Number.isInteger(number) && number >= -2147483648 && number <= 2147483647;
+	}
+	if (/^'(?:\\.|[^'\\])*'$/.test(arg)) {
+		const value = arg.slice(1, -1).replace(/\\(['\\])/g, '$1');
+		if (value.includes('\0')) return false;
+		if (type === 'enum') return tokens?.includes(value) === true;
+		// NAME_SIZE includes the terminating null.
+		return type === 'string' || (type === 'name' && value.length < 1024);
+	}
+	return true;
+}
+
 /** Checks what documents bind against what a schema declares, in both directions. */
 export function validate(schema: Schema, use: ModelUse): Issue[] {
 	const issues: Issue[] = [];
 
 	for (const name of [...use.values].sort()) {
-		if (!(name in schema.fields)) issues.push({ severity: 'error', name, message: `'${name}' is bound in the markup but the model has no such field.` });
+		if (!Object.hasOwn(schema.fields, name)) issues.push({ severity: 'error', name, message: `'${name}' is bound in the markup but the model has no such field.` });
 	}
 
 	for (const [array, members] of use.members) {
@@ -258,10 +351,27 @@ export function validate(schema: Schema, use: ModelUse): Issue[] {
 		}
 	}
 
-	for (const [name, count] of use.commands) {
+	for (const { name, args, range } of use.calls) {
 		const declared = schema.commands?.[name];
-		if (!declared) issues.push({ severity: 'error', name, message: `'${name}' is called by the markup but the model declares no such command.` });
-		else if (declared.length !== count) issues.push({ severity: 'error', name, message: `'${name}' is called with ${count} argument(s) but takes ${declared.length}.` });
+		if (!Array.isArray(declared)) {
+			issues.push({ severity: 'error', name, range, message: `'${name}' is called by the markup but the model declares no such command.` });
+		} else if (declared.length !== args.length) {
+			issues.push({ severity: 'error', name, range, message: `'${name}' is called with ${args.length} argument(s) but takes ${declared.length}.` });
+		} else if (schema.restricted) {
+			declared.forEach((parameter, index) => {
+				const [type, key] = parameter.split(/\s+/);
+				if (!acceptsArgument(args[index], type, schema.enumTokens?.[name]?.[key])) {
+					const expected = commandParameters(schema, name)![index];
+					issues.push({ severity: 'error', name, range, message: `'${name}' expects ${expected} for argument ${index + 1}.` });
+				}
+			});
+		}
+	}
+
+	if (schema.restricted) {
+		for (const { name, range } of use.writes) {
+			issues.push({ severity: 'error', name, range, message: `'${name}' is read-only. Use a registered command to request a change.` });
+		}
 	}
 
 	for (const name of Object.keys(schema.fields).sort()) {
@@ -273,7 +383,7 @@ export function validate(schema: Schema, use: ModelUse): Issue[] {
 
 /** Folds the uses of one model across several documents into one, since a model can serve many. */
 export function mergeUses(uses: ModelUse[]): ModelUse {
-	const merged: ModelUse = { values: new Set(), members: new Map(), commands: new Map() };
+	const merged = emptyUse();
 	for (const use of uses) {
 		for (const value of use.values) merged.values.add(value);
 		for (const [array, members] of use.members) {
@@ -281,6 +391,8 @@ export function mergeUses(uses: ModelUse[]): ModelUse {
 			for (const member of members) merged.members.get(array)!.add(member);
 		}
 		for (const [name, count] of use.commands) merged.commands.set(name, count);
+		merged.calls.push(...use.calls);
+		merged.writes.push(...use.writes);
 	}
 	return merged;
 }

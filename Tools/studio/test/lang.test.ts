@@ -121,6 +121,19 @@ describe('completion', () => {
 		expect(items.find((item) => item.label === 'Adjust')).toMatchObject({ insert: 'Adjust(${1:Index}, ${2:Delta})', snippet: true });
 		expect(labels('<p data-model="pause" data-event-click="Adjust(|">', 'rml', sources)).not.toContain('Resume');
 	});
+
+	it('shows the permitted enum tokens on a restricted command', () => {
+		const restricted: Sources = { ...sources, schema: () => ({
+			model: 'pause', restricted: true, fields: {}, commands: { Sort: ['enum Order'] },
+			enumTokens: { Sort: { Order: ['Name', 'Weight'] } },
+		}) };
+		const [text, offset] = at('<p data-model="pause" data-event-click="|">');
+		const command = complete(text, offset, 'rml', restricted).find((item) => item.label === 'Sort');
+		expect(command?.detail).toContain("'Weight'");
+		expect(command?.insert).toContain("'Name'");
+		const [markup, cursor] = at('<p data-model="pause" data-event-click="Sort(|)">');
+		expect(signature(markup, cursor, restricted)?.label).toContain("'Name'");
+	});
 });
 
 describe('hover and signatures', () => {

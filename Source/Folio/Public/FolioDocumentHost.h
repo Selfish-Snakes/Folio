@@ -88,7 +88,7 @@ public:
 	/** Re-reads stylesheets, leaving the DOM, focus, scroll and data models alone. */
 	void ReloadStyleSheets();
 
-	bool BindObjectModel(const FString& ModelName, UObject* Source, bool bPollEveryFrame);
+	bool BindObjectModel(const FString& ModelName, UObject* Source, bool bPollEveryFrame, bool bControlled = false);
 	bool HasObjectModel(const FString& ModelName) const;
 	void UnbindObjectModel(const FString& ModelName);
 	void UnbindAllObjectModels();
@@ -242,6 +242,7 @@ private:
 		FString Name;
 		TWeakObjectPtr<UObject> Source;
 		bool bPollEveryFrame;
+		bool bControlled = false;
 	};
 
 	void SuspendInput();

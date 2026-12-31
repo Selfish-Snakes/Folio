@@ -21,7 +21,7 @@ namespace
 			return false;
 		}
 
-		Entry.bFailed = !Host.BindObjectModel(Entry.ModelName, Entry.Source, Entry.bPollEveryFrame);
+		Entry.bFailed = !Host.BindObjectModel(Entry.ModelName, Entry.Source, Entry.bPollEveryFrame, Entry.bControlled);
 		if (Entry.bFailed)
 		{
 			Entry.Source = nullptr;
@@ -31,7 +31,7 @@ namespace
 	}
 }
 
-bool FFolioViewModelBindings::Bind(FFolioDocumentHost* Host, const FString& Name, UObject* Source, const bool bPollEveryFrame)
+bool FFolioViewModelBindings::Bind(FFolioDocumentHost* Host, const FString& Name, UObject* Source, const bool bPollEveryFrame, const bool bControlled)
 {
 	if (Name.IsEmpty() || Name == UTF8_TO_TCHAR(Folio::InputModel::Name()))
 	{
@@ -52,6 +52,7 @@ bool FFolioViewModelBindings::Bind(FFolioDocumentHost* Host, const FString& Name
 	Entry->bFailed = !IsValid(Source);
 	Entry->Source = Entry->bFailed ? nullptr : Source;
 	Entry->bPollEveryFrame = bPollEveryFrame;
+	Entry->bControlled = bControlled;
 	return Host ? MountBinding(*Host, *Entry) : !Entry->bFailed;
 }
 

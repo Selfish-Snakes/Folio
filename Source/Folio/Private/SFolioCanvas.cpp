@@ -300,9 +300,9 @@ void SFolioCanvas::MarkDirty(const TCHAR* Reason)
 	Host.MarkDirty(Reason);
 }
 
-bool SFolioCanvas::BindObjectModel(const FString& ModelName, UObject* Source, const bool bPollEveryFrame)
+bool SFolioCanvas::BindObjectModel(const FString& ModelName, UObject* Source, const bool bPollEveryFrame, const bool bControlled)
 {
-	return Host.BindObjectModel(ModelName, Source, bPollEveryFrame);
+	return Host.BindObjectModel(ModelName, Source, bPollEveryFrame, bControlled);
 }
 
 bool SFolioCanvas::RouteGamepadKeyDown(const FKeyEvent& KeyEvent)
